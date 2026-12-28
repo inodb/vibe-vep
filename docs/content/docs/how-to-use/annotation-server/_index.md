@@ -143,7 +143,7 @@ Measured on the GRCh37 build above, with SIFT/PolyPhen loaded:
 | **Startup** | ~70 seconds, most of it preloading 220,061 SIFT/PolyPhen matrices. Without that source it is a few seconds. |
 | **Memory** | 2.85 GB resident, 7.6 GB virtual. The indexes are memory-mapped, so most of that is page cache the kernel can reclaim; the transcript cache is the part that is really on the heap. |
 | **Network** | None at request time, except the `my_variant_info` and `oncokb` fields. `download` is the only command that needs the internet. |
-| **Limits** | Request bodies are capped at 32 MB (413 over that) and batches at 10,000 items (400). Responses are gzipped for clients that ask. |
+| **Limits** | Request bodies are capped at 32 MB (413 over that). Responses are gzipped for clients that ask. |
 
 **`serve` binds `127.0.0.1` by default.** There is no authentication in front
 of it, so serving a network is something you opt into rather than something
@@ -184,45 +184,6 @@ loaded isoform overrides  {"mskcc": 40547, "uniprot": 40547, ...}
 loaded reVUE catalogue    {"effects": 125}
 annotation sources loaded {"sources": ["genomic_index", "hotspots", "ensembl_predictions"]}
 ```
-
-## Running a public mirror
-
-The server has no authentication and sets `Access-Control-Allow-Origin: *`,
-which is right for a mirror — cBioPortal's mutation mapper calls Genome Nexus
-cross-origin from the browser — and means anything you expose is exposed to
-everyone. Three things follow from that.
-
-**Responses are compressed, and you want that.** A SIGNAL response repeats
-the same sixty tumour-type names in three arrays of every record, so
-`?hugoGeneSymbol=BRCA2` is 8.96 MB uncompressed and 0.26 MB gzipped. The
-server does this for any client sending `Accept-Encoding: gzip` and sets
-`Vary: Accept-Encoding`, so a cache in front of it stays correct. At AWS
-egress rates that one change is the difference between roughly $10,000 and
-roughly $300 a month at one request per second.
-
-**Requests are capped.** A body over 32 MB is refused with 413; a batch over
-10,000 items with 400, naming the limit so a client can chunk to it. Both sit
-far above real traffic — the annotation pipeline posts 600 variants a chunk —
-so they refuse abuse without changing what the mirror answers.
-
-**Put a CDN in front.** The amplification is unavoidable in the data: a
-37-byte request legitimately returns megabytes, because that is what Genome
-Nexus returns. Responses are deterministic per variant and per gene, which
-makes them ideal to cache. CloudFront or any CDN collapses repeat traffic,
-and gives you rate limiting and a WAF without putting either in this process.
-
-Two more worth knowing before you expose it:
-
-- **`fields=my_variant_info` calls a third party.** When no local gnomAD or
-  dbSNP data is present — the default, since dbSNP is a 17 GB opt-in — the
-  server falls back to myvariant.info, once per variant. On a public mirror
-  anyone can make your egress IP do that, and it will be rate-limited. Leave
-  the field unused, or build the dbSNP index.
-- **The data you are redistributing has licences.** Cancer Hotspots is ODbL,
-  AlphaMissense is CC BY 4.0, and ClinVar, SIGNAL and the Ensembl
-  SIFT/PolyPhen dumps each have their own terms. The API reports a `license`
-  field for the sources that carry one, which is a start and not the whole
-  obligation.
 
 ## Replacing the public Genome Nexus API
 
