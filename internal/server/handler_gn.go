@@ -67,9 +67,6 @@ func (s *Server) handleGNGenomicPost(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, len(locations)) {
-		return
-	}
 	if len(locations) == 0 {
 		writeError(w, http.StatusBadRequest, "empty array")
 		return
@@ -157,9 +154,6 @@ func (s *Server) handleGNHGVSPost(w http.ResponseWriter, r *http.Request) {
 	var notations []string
 	if err := json.NewDecoder(r.Body).Decode(&notations); err != nil {
 		writeDecodeError(w, err)
-		return
-	}
-	if tooManyItems(w, len(notations)) {
 		return
 	}
 	if len(notations) == 0 {

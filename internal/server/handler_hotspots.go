@@ -317,9 +317,6 @@ func (s *Server) handleHotspotsByGenomicPost(w http.ResponseWriter, r *http.Requ
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, len(locations)) {
-		return
-	}
 
 	version := hotspotVersion(r)
 	out := make([]aggregatedHotspots, 0, len(locations))
@@ -348,9 +345,6 @@ func (s *Server) handleHotspotsByProteinLocationsPost(w http.ResponseWriter, r *
 	var locations []proteinLocation
 	if err := json.NewDecoder(r.Body).Decode(&locations); err != nil {
 		writeDecodeError(w, err)
-		return
-	}
-	if tooManyItems(w, len(locations)) {
 		return
 	}
 

@@ -3,7 +3,6 @@ package server
 import (
 	"errors"
 	"net/http"
-	"strconv"
 )
 
 // maxRequestBodyBytes caps a POST body. Without a cap, json.Decode reads
@@ -15,14 +14,6 @@ import (
 // a chunk, which is tens of kilobytes. It is low enough that a body reaching
 // it is a mistake or an attack rather than a client doing its job.
 const maxRequestBodyBytes = 32 << 20
-
-// maxBatchItems caps how many entries one POST may carry. The body limit
-// alone does not: a megabyte of short HGVS strings is tens of thousands of
-// annotations, each walking every overlapping transcript.
-//
-// Set well above anything a real client sends -- the pipeline's default chunk
-// is 600 -- so this rejects abuse without changing what a mirror answers.
-const maxBatchItems = 10000
 
 // limitRequestBody caps every request body. Doing it here rather than in each
 // handler is what keeps it true of handlers added later: there are eleven
@@ -53,16 +44,4 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
-}
-
-// tooManyItems reports a batch that exceeds the cap, and says what the cap is
-// so a client can chunk to it rather than guess.
-func tooManyItems(w http.ResponseWriter, n int) bool {
-	if n <= maxBatchItems {
-		return false
-	}
-	writeError(w, http.StatusBadRequest,
-		"too many items in one request: send at most "+strconv.Itoa(maxBatchItems)+
-			", got "+strconv.Itoa(n))
-	return true
 }

@@ -127,9 +127,6 @@ func (s *Server) handlePfamDomainPost(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, len(accessions)) {
-		return
-	}
 
 	results := make([]pfamDomainResponse, 0, len(accessions))
 	for _, acc := range accessions {
@@ -352,10 +349,6 @@ func (s *Server) handleEnsemblTranscriptPost(w http.ResponseWriter, r *http.Requ
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, max(len(filter.TranscriptIDs), len(filter.GeneIDs),
-		len(filter.HugoSymbols), len(filter.ProteinIDs))) {
-		return
-	}
 
 	// The four lists are alternatives, not a union: genome-nexus takes the
 	// first non-empty one and ignores the rest, in this order. Sending both
@@ -561,9 +554,6 @@ func (s *Server) handlePtmExperimentalPost(w http.ResponseWriter, r *http.Reques
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, len(body.EnsemblTranscriptIds)) {
-		return
-	}
 
 	var allPtms []ptm.PTM
 	if body.EnsemblTranscriptId != "" {
@@ -613,9 +603,6 @@ func decodeStringList(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 	var ids []string
 	if err := json.NewDecoder(r.Body).Decode(&ids); err != nil {
 		writeDecodeError(w, err)
-		return nil, false
-	}
-	if tooManyItems(w, len(ids)) {
 		return nil, false
 	}
 	return ids, true

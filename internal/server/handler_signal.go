@@ -47,9 +47,6 @@ func (s *Server) handleSignalMutationPost(w http.ResponseWriter, r *http.Request
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, len(filter.HugoSymbols)) {
-		return
-	}
 	var docs []json.RawMessage
 	for _, symbol := range filter.HugoSymbols {
 		docs = append(docs, ctx.signalMut.ByHugoSymbol(symbol)...)

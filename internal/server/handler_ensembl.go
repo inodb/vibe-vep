@@ -67,9 +67,6 @@ func (s *Server) handleEnsemblRegionPost(w http.ResponseWriter, r *http.Request)
 		writeDecodeError(w, err)
 		return
 	}
-	if tooManyItems(w, len(body.Variants)) {
-		return
-	}
 	if len(body.Variants) == 0 {
 		writeError(w, http.StatusBadRequest, "variants array is empty")
 		return
@@ -159,9 +156,6 @@ func (s *Server) handleEnsemblHGVSPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeDecodeError(w, err)
-		return
-	}
-	if tooManyItems(w, len(body.HGVSNotations)) {
 		return
 	}
 	if len(body.HGVSNotations) == 0 {
