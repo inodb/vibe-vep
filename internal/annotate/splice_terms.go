@@ -19,32 +19,33 @@ const (
 // which is the order VEP emits them in. Only the terms vibe-vep can produce
 // need an entry; anything unknown sorts last but keeps a stable relative order.
 var consequenceRank = map[string]int{
-	ConsequenceSpliceAcceptor:        2,
-	ConsequenceSpliceDonor:           3,
-	ConsequenceStopGained:            4,
-	ConsequenceFrameshiftVariant:     5,
-	ConsequenceStopLost:              6,
-	ConsequenceStartLost:             7,
-	ConsequenceInframeInsertion:      9,
-	ConsequenceInframeDeletion:       10,
-	ConsequenceMissenseVariant:       11,
-	ConsequenceProteinAltering:       12,
-	ConsequenceSpliceDonor5thBase:    13,
-	ConsequenceSpliceRegion:          14,
-	ConsequenceSpliceDonorRegion:     15,
-	ConsequencePolypyrimidineTract:   16,
-	ConsequenceStartRetained:         18,
-	ConsequenceStopRetained:          19,
-	ConsequenceSynonymousVariant:     20,
-	ConsequenceCodingSequenceVariant: 21,
-	ConsequenceMatureMiRNA:           22,
-	Consequence5PrimeUTR:             23,
-	Consequence3PrimeUTR:             24,
-	ConsequenceNonCodingExon:         25,
-	ConsequenceIntronVariant:         26,
-	ConsequenceUpstreamGene:          29,
-	ConsequenceDownstreamGene:        30,
-	ConsequenceIntergenicVariant:     31,
+	ConsequenceSpliceAcceptor:          2,
+	ConsequenceSpliceDonor:             3,
+	ConsequenceStopGained:              4,
+	ConsequenceFrameshiftVariant:       5,
+	ConsequenceStopLost:                6,
+	ConsequenceStartLost:               7,
+	ConsequenceInframeInsertion:        9,
+	ConsequenceInframeDeletion:         10,
+	ConsequenceMissenseVariant:         11,
+	ConsequenceProteinAltering:         12,
+	ConsequenceSpliceDonor5thBase:      13,
+	ConsequenceSpliceRegion:            14,
+	ConsequenceSpliceDonorRegion:       15,
+	ConsequencePolypyrimidineTract:     16,
+	ConsequenceIncompleteTerminalCodon: 17,
+	ConsequenceStartRetained:           18,
+	ConsequenceStopRetained:            19,
+	ConsequenceSynonymousVariant:       20,
+	ConsequenceCodingSequenceVariant:   21,
+	ConsequenceMatureMiRNA:             22,
+	Consequence5PrimeUTR:               23,
+	Consequence3PrimeUTR:               24,
+	ConsequenceNonCodingExon:           25,
+	ConsequenceIntronVariant:           26,
+	ConsequenceUpstreamGene:            29,
+	ConsequenceDownstreamGene:          30,
+	ConsequenceIntergenicVariant:       31,
 }
 
 // MoreSevereTerm reports whether consequence term a ranks above b in the
@@ -146,15 +147,35 @@ func spanSpliceTerms(v *vcf.Variant, t *cache.Transcript) []string {
 	if spanEnd < v.Pos {
 		spanEnd = v.Pos
 	}
+	// Where one stretch replaces another, VEP measures what the change does
+	// to a splice site over the bases that actually differ, not over the
+	// whole replaced span. See vepDifferingRegions.
+	regions := vepDifferingRegions(v.Ref, v.Alt)
 	var terms []string
 	for pos := v.Pos; pos <= spanEnd; pos++ {
 		if !t.Contains(pos) {
-			// Outside the transcript there is nothing to name. Without this
-			// the nearest-exon lookup below answers with a large offset and
-			// the span picks up an intron_variant it has not earned.
+			// Past the end of the transcript there is no exon or intron to
+			// name -- the nearest-exon lookup would answer with a large
+			// offset and the span would pick up an intron_variant it has not
+			// earned -- but there is still an end, and VEP names the UTR
+			// that lies at it.
+			//
+			// That matters where the annotation stops at the coding
+			// sequence: a cds_end_NF transcript has no 3'UTR to run into, and
+			// one whose start codon sits on its first base has no 5'UTR, so
+			// the only bases to carry the term are the ones past the edge.
+			// TP53 ENST00000604348 ends at its last coding base, and VEP
+			// reports 17:7578478-7578491del as coding_sequence_variant,
+			// 3_prime_UTR_variant. Where a real UTR exists the deletion has
+			// already crossed it and earned the term anyway, so naming the
+			// outside bases costs nothing there.
+			terms = append(terms, utrTermAt(pos, t))
 			continue
 		}
 		if t.FindExon(pos) == nil {
+			if !positionDiffers(pos-v.Pos, regions) {
+				continue
+			}
 			if off, ok := intronOffset(pos, t); ok {
 				terms = append(terms, spliceTermsForOffset(off)...)
 			}
@@ -167,9 +188,104 @@ func spanSpliceTerms(v *vcf.Variant, t *cache.Transcript) []string {
 			terms = append(terms, ConsequenceCodingSequenceVariant)
 		} else if term := utrTermAt(pos, t); term != "" {
 			terms = append(terms, term)
+		} else if !t.IsProteinCoding() {
+			// A non-coding transcript has neither a CDS nor a UTR, but the
+			// base is in an exon all the same and VEP names it: a deletion
+			// reaching in from the intron is splice_acceptor_variant,
+			// non_coding_transcript_exon_variant, not the bare site with
+			// non_coding_transcript_variant stuck on the end.
+			terms = append(terms, nonCodingExonTerm(t))
+		}
+	}
+	// A replacement longer than what it replaces has differing bases past
+	// the end of the reference span, and VEP reads its intron effects there
+	// too. Nothing exonic is read there: the coding terms come from the
+	// replaced span alone.
+	for _, r := range regions {
+		for off := r[0]; off <= r[1]; off++ {
+			pos := v.Pos + off
+			if pos <= spanEnd || !t.Contains(pos) || t.FindExon(pos) != nil {
+				continue
+			}
+			if intronOff, ok := intronOffset(pos, t); ok {
+				terms = append(terms, spliceTermsForOffset(intronOff)...)
+			}
 		}
 	}
 	return terms
+}
+
+// vepDifferingRegions returns the stretches of a change VEP works its intron
+// effects out from, as offsets from the first replaced base.
+//
+// VEP compares the two alleles base by base and keeps only the runs where
+// they differ (VariationFeatureOverlapAllele::_get_differing_regions), then
+// asks whether those runs -- not the whole replaced span -- reach a splice
+// site. X:53253908 replaces 21 bases with 11 and the span covers the fifth
+// base of the intron, but that base is one of the ten the two alleles share,
+// so VEP reports splice_donor_region_variant where the span alone would say
+// splice_donor_5th_base_variant.
+//
+// The rule applies only where both alleles are longer than one base, which
+// is VEP's own condition: everything else is measured over the whole span,
+// and nil says so.
+func vepDifferingRegions(ref, alt string) [][2]int64 {
+	if len(ref) < 2 || len(alt) < 2 {
+		return nil
+	}
+	// Perl pads the shorter allele with zero bytes before the comparison, so
+	// every base past the end of one of them counts as differing.
+	longest := len(ref)
+	if len(alt) > longest {
+		longest = len(alt)
+	}
+	var regions [][2]int64
+	for i := 0; i < longest; i++ {
+		if i < len(ref) && i < len(alt) && ref[i] == alt[i] {
+			continue
+		}
+		if n := len(regions); n > 0 && regions[n-1][1] == int64(i)-1 {
+			regions[n-1][1] = int64(i)
+			continue
+		}
+		regions = append(regions, [2]int64{int64(i), int64(i)})
+	}
+	return regions
+}
+
+// positionDiffers reports whether an offset from the first replaced base
+// falls in one of the differing stretches. A nil list means the rule does
+// not apply and every position counts.
+func positionDiffers(offset int64, regions [][2]int64) bool {
+	if regions == nil {
+		return true
+	}
+	for _, r := range regions {
+		if offset >= r[0] && offset <= r[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// insertionIsWithinTheExon reports whether both bases an insertion sits
+// between are exonic. Anything that covers bases of its own is judged by
+// those, so only an insertion is asked.
+func insertionIsWithinTheExon(v *vcf.Variant, t *cache.Transcript) bool {
+	if len(v.Ref) > 0 {
+		return true
+	}
+	return t.FindExon(v.Pos) != nil && t.FindExon(v.Pos+1) != nil
+}
+
+// nonCodingExonTerm names an exonic base on a transcript that codes for
+// nothing. VEP reports the mature miRNA product where there is one and the
+// transcript exon otherwise, never both.
+func nonCodingExonTerm(t *cache.Transcript) string {
+	if t.Biotype == "miRNA" {
+		return ConsequenceMatureMiRNA
+	}
+	return ConsequenceNonCodingExon
 }
 
 // utrTermAt names the UTR an exonic non-coding position falls in.
@@ -299,13 +415,6 @@ func joinConsequenceTerms(terms []string) string {
 		// only with splice, intron and UTR terms -- never with a term that
 		// names the protein change.
 		if hasNamedCoding && t == ConsequenceCodingSequenceVariant {
-			continue
-		}
-		// A span long enough to cover both UTRs still gets one UTR term:
-		// in a VEP111 MSK-IMPACT MAF the two never appear together. The 5'
-		// one wins, as it does for a deletion running from the 5'UTR through
-		// the whole CDS.
-		if seen[Consequence5PrimeUTR] && t == Consequence3PrimeUTR {
 			continue
 		}
 		out = append(out, t)

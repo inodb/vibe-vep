@@ -140,6 +140,24 @@ vibe-vep annotate vcf --pick input.vcf
 vibe-vep convert vcf2maf input.vcf -o output.maf
 ```
 
+## Serving the Genome Nexus API
+
+`vibe-vep serve` answers the Genome Nexus API, so an existing Genome Nexus
+client can be pointed at it by base URL alone:
+
+```bash
+vibe-vep download --assembly GRCh37
+vibe-vep prepare  --assembly GRCh37
+vibe-vep serve    --assembly GRCh37 --port 38080
+
+curl "http://localhost:38080/annotation/genomic/7,140453136,140453136,A,T?isoformOverrideSource=mskcc"
+```
+
+See [Annotation Server](../annotation-server/) for the full path: what each
+reference source costs, how to repoint the annotation pipeline or cBioPortal,
+which of the 47 Genome Nexus endpoints are served, and what the responses
+look like.
+
 ## Configuration
 
 vibe-vep reads configuration from `~/.vibe-vep.yaml` (or `--config` flag). Environment variables with `VIBE_VEP_` prefix also work (e.g. `VIBE_VEP_ONCOKB_CANCER_GENE_LIST`).
@@ -153,7 +171,8 @@ oncokb:
 annotations:
   alphamissense: true   # AlphaMissense pathogenicity scores (CC BY 4.0)
   clinvar: true         # ClinVar clinical significance
-  hotspots: /path/to/hotspots_v2_and_3d.txt  # Cancer Hotspots (path to TSV)
+  hotspots: /path/to/hotspots_v2_and_3d.txt  # Cancer Hotspots: downloaded by
+                        # default; set a path only to override that copy
   signal: true          # SIGNAL germline frequencies (GRCh37 only)
 ```
 
@@ -171,7 +190,8 @@ vibe-vep prepare   # builds SQLite index
 vibe-vep config set annotations.clinvar true
 vibe-vep download  # fetches ~182 MB clinvar.vcf.gz
 
-# Hotspots: point to TSV file
+# Hotspots: downloaded and enabled by default, nothing to configure.
+# Set a path only to annotate from your own copy instead:
 vibe-vep config set annotations.hotspots /path/to/hotspots_v2_and_3d.txt
 
 # SIGNAL (GRCh37 only): enable

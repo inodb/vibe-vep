@@ -1,6 +1,6 @@
 ---
 title: Browser Query
-weight: 5
+weight: 6
 aliases:
   - /docs/browser-query/
 ---

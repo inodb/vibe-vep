@@ -2,6 +2,12 @@ module github.com/inodb/vibe-vep
 
 go 1.24.0
 
+// Pinned to a patched 1.24: go1.24.0 ships 46 known stdlib CVEs that this
+// code reaches, including request smuggling via invalid chunked encoding
+// (GO-2025-3563), which matters for a server behind a proxy. The language
+// version stays at 1.24 so contributors are not forced onto a newer one.
+toolchain go1.24.13
+
 require (
 	github.com/marcboeker/go-duckdb v1.8.5
 	github.com/parquet-go/parquet-go v0.24.0
@@ -14,7 +20,7 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.1.1 // indirect
+	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/apache/arrow-go/v18 v18.1.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
@@ -25,7 +31,7 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/klauspost/compress v1.17.11 // indirect
+	github.com/klauspost/compress v1.19.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.9 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-runewidth v0.0.15 // indirect

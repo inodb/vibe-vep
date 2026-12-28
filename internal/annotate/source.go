@@ -29,6 +29,27 @@ type AnnotationSource interface {
 type ColumnDef struct {
 	Name        string // short name, e.g. "score"
 	Description string // human-readable description
+
+	// Key is where the value sits in the annotation's Extra map, when that
+	// is not the source name joined to Name. A source whose columns already
+	// carry a prefix of their own -- sift.score, polyphen.score -- stores
+	// them under that bare name, because the JSON and GN responses read them
+	// there; without Key the table writers would look under
+	// ensembl_predictions.sift.score and find nothing.
+	Key string
+}
+
+// ExtraKey returns where to read this column from the Extra map, given the
+// name of the source that produced it.
+func (c ColumnDef) ExtraKey(sourceName string) string {
+	switch {
+	case c.Key != "":
+		return c.Key
+	case sourceName == "":
+		return c.Name
+	default:
+		return sourceName + "." + c.Name
+	}
 }
 
 // CoreColumns defines the columns produced by vibe-vep's core prediction.

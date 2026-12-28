@@ -1,5 +1,10 @@
 # Build stage: compile vibe-vep with CGO enabled (required for DuckDB + SQLite).
 FROM golang:1.24-bookworm AS builder
+# Version stamped into the binary and reported at /version. Pass real values
+# with --build-arg; the defaults make an unstamped image obvious.
+ARG VERSION=dev
+ARG COMMIT=none
+ARG DATE=unknown
 
 WORKDIR /build
 
@@ -10,7 +15,7 @@ RUN go mod download
 # Build the binary.
 COPY . .
 RUN CGO_ENABLED=1 go build \
-    -ldflags="-s -w" \
+    -ldflags="-s -w -X main.version=$VERSION -X main.commit=$COMMIT -X main.date=$DATE" \
     -o /vibe-vep \
     ./cmd/vibe-vep
 
@@ -24,6 +29,10 @@ RUN apt-get update && \
 COPY --from=builder /vibe-vep /usr/local/bin/vibe-vep
 
 # Default data directory.
+# This image is the CLI, not the server: download and prepare write the
+# indexes into /data, which is a mount from the host. Forcing a non-root user
+# here would break writing to a directory the host owns, and nothing in this
+# image listens on a network. The two serving images do run as non-root.
 VOLUME /data
 WORKDIR /data
 

@@ -3,7 +3,10 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"github.com/inodb/vibe-vep/internal/datasource/ensemblgenes"
+	"github.com/inodb/vibe-vep/internal/datasource/ensemblmirna"
 	"io"
 	"net/http"
 	"os"
@@ -83,11 +86,31 @@ func GencodeRefSeqFileName(assembly string) string {
 	return fmt.Sprintf("gencode.%s.metadata.RefSeq.gz", GencodeVersionForAssembly(assembly))
 }
 
+// genomeFASTAName returns the soft-masked primary assembly FASTA GENCODE
+// ships beside each release. The patch level is part of the filename and does
+// not follow from the release number, so it is spelled out per assembly.
+func genomeFASTAName(assembly string) string {
+	if strings.EqualFold(assembly, "GRCh37") {
+		return "GRCh37.p13.genome.fa.gz"
+	}
+	return "GRCh38.p14.genome.fa.gz"
+}
+
+// getGenomeFASTAURL returns the URL of the whole-genome FASTA. vibe-vep reads
+// it for intron flanking sequence and to renormalise hgvsg the way HGVS
+// requires; without it those two degrade quietly, which is why it is part of
+// the default download rather than an opt-in source.
+func getGenomeFASTAURL(assembly string) string {
+	release := strings.TrimPrefix(GencodeVersionForAssembly(assembly), "v")
+	return fmt.Sprintf("%s/release_%s/%s", gencodeBase, release, genomeFASTAName(assembly))
+}
+
 func newDownloadCmd(verbose *bool) *cobra.Command {
 	var (
-		assembly  string
-		outputDir string
-		gtfOnly   bool
+		assembly   string
+		outputDir  string
+		gtfOnly    bool
+		skipGenome bool
 	)
 
 	cmd := &cobra.Command{
@@ -96,8 +119,8 @@ func newDownloadCmd(verbose *bool) *cobra.Command {
 		Long: `Download GENCODE annotation files and optional annotation source data.
 
 Core files (always downloaded):
-  GENCODE GTF + FASTA transcripts, canonical transcript overrides,
-  GENCODE transcript -> RefSeq accession metadata
+  GENCODE GTF + FASTA transcripts, the genome reference (~805 MB),
+  canonical transcript overrides, GENCODE transcript -> RefSeq metadata
 
 Optional annotation sources (enabled via config):
   annotations.alphamissense  AlphaMissense pathogenicity scores (~643 MB)
@@ -123,18 +146,19 @@ Optional annotation sources (enabled via config):
 				return fmt.Errorf("creating logger: %w", err)
 			}
 			defer logger.Sync()
-			return runDownload(logger, assembly, outputDir, gtfOnly)
+			return runDownload(logger, assembly, outputDir, gtfOnly, skipGenome)
 		},
 	}
 
 	cmd.Flags().StringVar(&assembly, "assembly", "GRCh38", "Genome assembly: GRCh37 or GRCh38")
 	cmd.Flags().StringVar(&outputDir, "output", "", "Output directory (default: ~/.vibe-vep/)")
 	cmd.Flags().BoolVar(&gtfOnly, "gtf-only", false, "Only download GTF annotations (skip FASTA sequences)")
+	cmd.Flags().BoolVar(&skipGenome, "skip-genome", false, "Skip the ~805 MB genome reference (hgvsg is then left unnormalised)")
 
 	return cmd
 }
 
-func runDownload(logger *zap.Logger, assembly, outputDir string, gtfOnly bool) error {
+func runDownload(logger *zap.Logger, assembly, outputDir string, gtfOnly, skipGenome bool) error {
 	var err error
 	assembly, err = normalizeAssembly(assembly)
 	if err != nil {
@@ -187,6 +211,21 @@ func runDownload(logger *zap.Logger, assembly, outputDir string, gtfOnly bool) e
 			return fmt.Errorf("downloading FASTA: %w", err)
 		}
 		addChecksum(fastaFile, sum)
+	}
+
+	// Download the whole-genome FASTA. It is the largest core file at ~805 MB,
+	// and skipping it is supported, but an install without it reports hgvsg
+	// where the query put the change rather than where HGVS requires it.
+	if !gtfOnly && !skipGenome {
+		fmt.Printf("\nDownloading genome reference (~805 MB)...\n")
+		genomeURL := getGenomeFASTAURL(assembly)
+		genomeFile := filepath.Join(rawDir, genomeFASTAName(assembly))
+		if sum, err := downloadFile(genomeURL, genomeFile); err != nil {
+			logger.Warn("could not download the genome reference: hgvsg will not be renormalised and intron flanks will be missing",
+				zap.String("url", genomeURL), zap.Error(err))
+		} else {
+			addChecksum(genomeFile, sum)
+		}
 	}
 
 	// Download Genome Nexus canonical transcript overrides
@@ -292,6 +331,80 @@ func runDownload(logger *zap.Logger, assembly, outputDir string, gtfOnly bool) e
 		}
 	}
 
+	// Download the gene table of the Ensembl release the VEP cache was built
+	// from. VEP reports gene_symbol and hgnc_id from there, not from HGNC,
+	// and the two drift as HGNC renames genes. The three core tables are
+	// reduced here to one small file and the originals are kept, as every
+	// other raw source is.
+	{
+		geneURL, xrefURL, dbURL := getEnsemblCoreURLs(assembly)
+		fmt.Printf("\nDownloading Ensembl gene table...\n")
+		geneFile := filepath.Join(rawDir, "gene.txt.gz")
+		xrefFile := filepath.Join(rawDir, "xref.txt.gz")
+		dbFile := filepath.Join(rawDir, "external_db.txt.gz")
+		ok := true
+		for url, dest := range map[string]string{geneURL: geneFile, xrefURL: xrefFile, dbURL: dbFile} {
+			sum, err := downloadFile(url, dest)
+			if err != nil {
+				logger.Warn("could not download Ensembl core table",
+					zap.String("url", url), zap.Error(err))
+				ok = false
+				continue
+			}
+			addChecksum(dest, sum)
+		}
+		if ok {
+			out := filepath.Join(rawDir, EnsemblGeneXrefFileName)
+			n, err := ensemblgenes.Reduce(geneFile, xrefFile, dbFile, out)
+			if err != nil {
+				logger.Warn("could not build the Ensembl gene table", zap.Error(err))
+			} else {
+				fmt.Printf("  wrote %s (%d genes)\n", EnsemblGeneXrefFileName, n)
+				if sum, err := checksumFile(out); err == nil {
+					addChecksum(out, sum)
+				}
+			}
+		}
+	}
+
+	// Download where the mature products of each microRNA sit along their
+	// precursor. VEP reports mature_miRNA_variant only for a variant that
+	// touches one; without the coordinates the whole hairpin looks mature.
+	{
+		transcriptURL, attribURL, attribTypeURL := getEnsemblMiRNAURLs(assembly)
+		fmt.Printf("\nDownloading Ensembl mature miRNA coordinates...\n")
+		transcriptFile := filepath.Join(rawDir, "transcript.txt.gz")
+		attribFile := filepath.Join(rawDir, "transcript_attrib.txt.gz")
+		attribTypeFile := filepath.Join(rawDir, "attrib_type.txt.gz")
+		ok := true
+		for url, dest := range map[string]string{
+			transcriptURL: transcriptFile,
+			attribURL:     attribFile,
+			attribTypeURL: attribTypeFile,
+		} {
+			sum, err := downloadFile(url, dest)
+			if err != nil {
+				logger.Warn("could not download Ensembl core table",
+					zap.String("url", url), zap.Error(err))
+				ok = false
+				continue
+			}
+			addChecksum(dest, sum)
+		}
+		if ok {
+			out := filepath.Join(rawDir, EnsemblMiRNAFileName)
+			n, err := ensemblmirna.Reduce(transcriptFile, attribFile, attribTypeFile, out)
+			if err != nil {
+				logger.Warn("could not build the mature miRNA table", zap.Error(err))
+			} else {
+				fmt.Printf("  wrote %s (%d transcripts)\n", EnsemblMiRNAFileName, n)
+				if sum, err := checksumFile(out); err == nil {
+					addChecksum(out, sum)
+				}
+			}
+		}
+	}
+
 	// Download PTM data (same file for both assemblies, protein-level data).
 	{
 		ptmURL := getPtmURL()
@@ -301,6 +414,92 @@ func runDownload(logger *zap.Logger, assembly, outputDir string, gtfOnly bool) e
 			logger.Warn("could not download PTM data", zap.Error(err))
 		} else {
 			addChecksum(ptmFile, sum)
+		}
+	}
+
+	// Download the SIGNAL mutation catalogue if enabled. This is not the
+	// frequencies table the annotation path reads: it carries the
+	// per-tumour-type counts and the germline calls the /signal endpoints
+	// report, which a frequency cannot supply.
+	if viper.GetBool("annotations.signal") {
+		fmt.Printf("\nDownloading SIGNAL mutation catalogue...\n")
+		sigFile := filepath.Join(rawDir, SignalMutationsFileName)
+		if sum, err := downloadFile(getSignalMutationsURL(), sigFile); err != nil {
+			logger.Warn("could not download SIGNAL mutations", zap.Error(err))
+		} else {
+			addChecksum(sigFile, sum)
+		}
+	}
+
+	// Download Mutation Assessor if enabled in config. It is 1.66 GB across
+	// four files, and is never unpacked -- the loader reads the gzip.
+	if viper.GetBool("annotations.mutation-assessor") {
+		fmt.Printf("\nMutation Assessor enabled in config, downloading %d files...\n", len(mutationAssessorURLs()))
+		for _, u := range mutationAssessorURLs() {
+			maFile := filepath.Join(rawDir, filepath.Base(u))
+			if sum, err := downloadFile(u, maFile); err != nil {
+				logger.Warn("could not download Mutation Assessor data", zap.String("url", u), zap.Error(err))
+			} else {
+				addChecksum(maFile, sum)
+			}
+		}
+	}
+
+	// Download the cancer hotspots table. It is small, curated per assembly,
+	// and the same file the matching gn-mongo image imports.
+	{
+		fmt.Printf("\nDownloading cancer hotspots...\n")
+		hotspotsFile := filepath.Join(rawDir, HotspotsFileName)
+		var lastErr error
+		for _, u := range getHotspotsURLs(assembly) {
+			sum, err := downloadFile(u, hotspotsFile)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			addChecksum(hotspotsFile, sum)
+			lastErr = nil
+			break
+		}
+		if lastErr != nil {
+			logger.Warn("could not download cancer hotspots", zap.Error(lastErr))
+		}
+	}
+
+	// Download the Ensembl transcript records. The /ensembl endpoints report
+	// CCDS and RefSeq accessions, exon identifiers and Pfam domain ranges,
+	// none of which the GENCODE GTF carries, so they come from the same file
+	// genome-nexus loads into its ensembl.transcript collection.
+	{
+		fmt.Printf("\nDownloading Ensembl transcript records...\n")
+		txFile := filepath.Join(rawDir, EnsemblTranscriptsFileName)
+		if sum, err := downloadFile(getEnsemblTranscriptsURL(assembly), txFile); err != nil {
+			logger.Warn("could not download ensembl transcript records", zap.Error(err))
+		} else {
+			addChecksum(txFile, sum)
+		}
+	}
+
+	// Download the per-source version table. It names the release of every
+	// curated source, and is what /version reports.
+	{
+		versionFile := filepath.Join(rawDir, "annotation_version.txt")
+		if sum, err := downloadFile(getAnnotationVersionURL(assembly), versionFile); err != nil {
+			logger.Warn("could not download annotation version table", zap.Error(err))
+		} else {
+			addChecksum(versionFile, sum)
+		}
+	}
+
+	// Download the reVUE catalogue (same file for both assemblies: it is
+	// keyed by genomic location and transcript, and carries both builds).
+	{
+		fmt.Printf("\nDownloading reVUE catalogue...\n")
+		revueFile := filepath.Join(rawDir, RevueFileName)
+		if sum, err := downloadFile(getRevueURL(), revueFile); err != nil {
+			logger.Warn("could not download reVUE catalogue", zap.Error(err))
+		} else {
+			addChecksum(revueFile, sum)
 		}
 	}
 
@@ -352,65 +551,140 @@ func writeChecksums(path string, checksums map[string]string) error {
 
 // downloadFile downloads a file from URL to the destination path with progress,
 // computing a SHA-256 checksum along the way. Returns the hex-encoded checksum.
+// downloadAttempts is how many times a single file is fetched before giving
+// up. The large sources are hundreds of megabytes to several gigabytes over
+// public FTP-backed HTTP, and a connection dropped mid-stream is routine: the
+// 805 MB genome reference failed at 8% on a first run here.
+const downloadAttempts = 5
+
+// httpStatusError is a refusal from the server rather than a broken
+// connection. Retrying it only wastes time, and resuming is meaningless.
+type httpStatusError struct{ status string }
+
+func (e *httpStatusError) Error() string { return "HTTP error: " + e.status }
+
+// downloadFile fetches url into destPath, resuming a partial download and
+// retrying a dropped connection. A file already at destPath is left alone and
+// only re-hashed. The partial file is kept between attempts, so a transfer
+// interrupted near the end does not start over -- including across runs of
+// the download command, since the next one picks up the same .tmp file.
 func downloadFile(url, destPath string) (string, error) {
-	// Check if file already exists
 	if info, err := os.Stat(destPath); err == nil {
 		fmt.Printf("  %s already exists (%s), skipping\n", filepath.Base(destPath), formatSize(info.Size()))
 		return checksumFile(destPath)
 	}
 
 	fmt.Printf("  Downloading %s...\n", filepath.Base(destPath))
+	tmpPath := destPath + ".tmp"
 
-	// Create HTTP client with timeout
-	client := &http.Client{
-		Timeout: 30 * time.Minute, // Long timeout for large files
+	var lastErr error
+	for attempt := 1; attempt <= downloadAttempts; attempt++ {
+		err := fetchInto(url, tmpPath)
+		if err == nil {
+			if err := os.Rename(tmpPath, destPath); err != nil {
+				os.Remove(tmpPath)
+				return "", fmt.Errorf("rename file: %w", err)
+			}
+			sum, err := checksumFile(destPath)
+			if err != nil {
+				return "", fmt.Errorf("checksum: %w", err)
+			}
+			info, err := os.Stat(destPath)
+			if err != nil {
+				return "", fmt.Errorf("stat: %w", err)
+			}
+			fmt.Printf("    Done: %s (sha256:%s)\n", formatSize(info.Size()), sum[:12])
+			return sum, nil
+		}
+
+		lastErr = err
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) {
+			os.Remove(tmpPath)
+			return "", err
+		}
+		if attempt == downloadAttempts {
+			break
+		}
+		have := int64(0)
+		if info, statErr := os.Stat(tmpPath); statErr == nil {
+			have = info.Size()
+		}
+		wait := time.Duration(attempt) * 2 * time.Second
+		fmt.Printf("\n    %v; retrying in %v (attempt %d of %d, %s already fetched)\n",
+			err, wait, attempt+1, downloadAttempts, formatSize(have))
+		time.Sleep(wait)
 	}
 
-	resp, err := client.Get(url)
+	return "", fmt.Errorf("download failed after %d attempts: %w", downloadAttempts, lastErr)
+}
+
+// fetchInto writes url into tmpPath, continuing from whatever is already
+// there. A server that will not honour the range request is not an error: the
+// partial file is discarded and the transfer starts again from zero.
+func fetchInto(url, tmpPath string) error {
+	have := int64(0)
+	if info, err := os.Stat(tmpPath); err == nil {
+		have = info.Size()
+	}
+
+	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return "", fmt.Errorf("HTTP request failed: %w", err)
+		return fmt.Errorf("build request: %w", err)
+	}
+	if have > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
+	}
+
+	client := &http.Client{Timeout: 3 * time.Hour}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP error: %s", resp.Status)
+	switch {
+	case have > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		// Everything asked for is already on disk.
+		return nil
+	case have > 0 && resp.StatusCode == http.StatusPartialContent:
+		// Continue where the last attempt stopped.
+	case resp.StatusCode == http.StatusOK:
+		// A fresh transfer, either because nothing was on disk or because the
+		// server ignored the range header and is sending the whole file.
+		have = 0
+	default:
+		return &httpStatusError{status: resp.Status}
 	}
 
-	// Create destination file
-	tmpPath := destPath + ".tmp"
-	f, err := os.Create(tmpPath)
+	flags := os.O_CREATE | os.O_WRONLY
+	if have > 0 {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(tmpPath, flags, 0644)
 	if err != nil {
-		return "", fmt.Errorf("create file: %w", err)
+		return fmt.Errorf("create file: %w", err)
 	}
 
-	// Copy with progress + SHA-256
-	var downloaded int64
-	contentLength := resp.ContentLength
-
-	pw := &progressWriter{
-		total:      contentLength,
-		downloaded: &downloaded,
-		lastPrint:  time.Now(),
+	total := int64(0)
+	if resp.ContentLength > 0 {
+		total = have + resp.ContentLength
 	}
+	downloaded := have
+	pw := &progressWriter{total: total, downloaded: &downloaded, lastPrint: time.Now()}
 
-	h := sha256.New()
-	_, err = io.Copy(f, io.TeeReader(resp.Body, io.MultiWriter(pw, h)))
-	f.Close()
-
-	if err != nil {
-		os.Remove(tmpPath)
-		return "", fmt.Errorf("download failed: %w", err)
+	_, copyErr := io.Copy(f, io.TeeReader(resp.Body, pw))
+	closeErr := f.Close()
+	if copyErr != nil {
+		// Keep the partial file: the next attempt resumes from it.
+		return fmt.Errorf("download interrupted: %w", copyErr)
 	}
-
-	// Rename temp file to final destination
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		os.Remove(tmpPath)
-		return "", fmt.Errorf("rename file: %w", err)
+	if closeErr != nil {
+		return fmt.Errorf("close file: %w", closeErr)
 	}
-
-	checksum := hex.EncodeToString(h.Sum(nil))
-	fmt.Printf("    Done: %s (sha256:%s)\n", formatSize(downloaded), checksum[:12])
-	return checksum, nil
+	return nil
 }
 
 // checksumFile computes the SHA-256 checksum of an existing file.
@@ -469,8 +743,8 @@ func formatSize(bytes int64) string {
 
 // Annotation source data file names.
 const (
-	ClinVarFileName      = "clinvar.vcf.gz"
-	SignalFileName       = "signaldb_all_variants_frequencies.txt"
+	ClinVarFileName            = "clinvar.vcf.gz"
+	SignalFileName             = "signaldb_all_variants_frequencies.txt"
 	DbSnpFileName              = "dbsnp.vcf.gz"
 	EnsemblPredDBName          = "ensembl_sift_polyphen.sqlite"
 	EnsemblTranslationMD5Name  = "translation_md5.txt.gz"
@@ -478,7 +752,17 @@ const (
 	PfamAFileName              = "pfamA.txt"
 	PfamBiomartFileName        = "ensembl_biomart_pfam.txt"
 	PtmFileName                = "ptm.json.gz"
+	SignalMutationsFileName    = "signal_mutations.json.gz"
 	UniprotMappingFileName     = "enst_to_uniprot_mapping_id.txt"
+	CancerGeneListFileName     = "cancerGeneList.tsv"
+	RevueFileName              = "VUEs.json"
+	HotspotsFileName           = "hotspots_v2_and_3d.txt"
+	EnsemblTranscriptsFileName = "ensembl_biomart_transcripts.json.gz"
+	EnsemblGeneXrefFileName    = "ensembl_gene_xref.txt"
+	EnsemblMiRNAFileName       = "ensembl_mature_mirna.txt"
+	EnsemblTranscriptDBName    = "ensembl_transcripts.sqlite"
+	SignalMutationDBName       = "signal_mutations.sqlite"
+	MutationAssessorDBName     = "mutation_assessor.sqlite"
 )
 
 // GnomadFileName returns the expected filename for the given assembly.
@@ -511,16 +795,28 @@ func AlphaMissenseFileName(assembly string) string {
 	return filepath.Base(getAlphaMissenseURL(assembly))
 }
 
-// getEnsemblVariationBaseURL returns the base URL for the Ensembl variation MySQL dump,
-// using the Ensembl release that matches our GENCODE version.
+// ensemblVariationReleaseGRCh37 is the release whose SIFT and PolyPhen tables
+// we read for GRCh37.
+//
+// It is deliberately not EnsemblReleaseForAssembly's answer. That returns 75,
+// the release GENCODE v19 came from, and release 75's protein_function_predictions
+// is still served -- but its scores are from 2014 and disagree with every
+// current Ensembl tool. GRCh37's gene set has been frozen since, so the
+// peptides, and therefore the MD5s these tables are keyed by, are identical in
+// the releases that followed: release 115 lists the same translation_md5_id for
+// BRAF, KRAS, TP53 and PIK3CA as release 75 does. Reading the newer scores for
+// the same peptides is what makes vibe-vep agree with grch37.rest.ensembl.org.
+const ensemblVariationReleaseGRCh37 = 115
+
+// getEnsemblVariationBaseURL returns the base URL for the Ensembl variation MySQL dump.
+// GRCh37's copy lives under the frozen grch37/ tree rather than beside GRCh38's.
 func getEnsemblVariationBaseURL(assembly string) string {
-	rel := EnsemblReleaseForAssembly(assembly)
-	switch strings.ToUpper(assembly) {
-	case "GRCH37":
-		return fmt.Sprintf("https://ftp.ensembl.org/pub/release-%d/mysql/homo_sapiens_variation_%d_37", rel, rel)
-	default:
-		return fmt.Sprintf("https://ftp.ensembl.org/pub/release-%d/mysql/homo_sapiens_variation_%d_38", rel, rel)
+	if strings.EqualFold(assembly, "GRCh37") {
+		rel := ensemblVariationReleaseGRCh37
+		return fmt.Sprintf("https://ftp.ensembl.org/pub/grch37/release-%d/mysql/homo_sapiens_variation_%d_37", rel, rel)
 	}
+	rel := EnsemblReleaseForAssembly(assembly)
+	return fmt.Sprintf("https://ftp.ensembl.org/pub/release-%d/mysql/homo_sapiens_variation_%d_38", rel, rel)
 }
 
 // getDbSnpURL returns the download URL for dbSNP VCF.
@@ -580,6 +876,13 @@ func getPtmURL() string {
 	return "https://raw.githubusercontent.com/genome-nexus/genome-nexus-importer/master/data/ptm/export/ptm.json.gz"
 }
 
+// getSignalMutationsURL returns the SIGNAL mutation catalogue, which is the
+// same file for both assemblies: it records a variant by the GRCh37
+// coordinates SIGNAL published, and genome-nexus serves it unchanged.
+func getSignalMutationsURL() string {
+	return "https://raw.githubusercontent.com/genome-nexus/genome-nexus-importer/master/data/signal/export/mutations.json.gz"
+}
+
 // getUniprotMappingURL returns the download URL for the UniProt transcript mapping.
 func getUniprotMappingURL(assembly string) string {
 	const base = "https://raw.githubusercontent.com/genome-nexus/genome-nexus-importer/master/data/uniprot/export"
@@ -589,6 +892,73 @@ func getUniprotMappingURL(assembly string) string {
 	default:
 		return base + "/grch38_ensembl95_enst_to_uniprot_mapping_id.txt"
 	}
+}
+
+// getRevueURL returns the download URL for the reVUE catalogue.
+func getRevueURL() string {
+	return "https://raw.githubusercontent.com/knowledgesystems/reVUE-data/main/generated/VUEs.json"
+}
+
+// importerBundle names the genome-nexus-importer data directory an assembly's
+// curated files live in. It is the same naming the gn-mongo images use, so a
+// file fetched here is the file that deployment imported.
+func importerBundle(assembly string) string {
+	if strings.EqualFold(assembly, "GRCh37") {
+		return "grch37_ensembl111"
+	}
+	return "grch38_ensembl95"
+}
+
+// importerExportURL returns the URL of a curated file in the importer's export
+// directory for an assembly.
+func importerExportURL(assembly, filename string) string {
+	const base = "https://raw.githubusercontent.com/genome-nexus/genome-nexus-importer/master/data"
+	return base + "/" + importerBundle(assembly) + "/export/" + filename
+}
+
+// mutationAssessorURLs returns the four files Mutation Assessor is
+// distributed as. They are assembly-independent: the predictions are keyed by
+// UniProt accession and protein change, not by genomic coordinate.
+func mutationAssessorURLs() []string {
+	const base = "https://genome-nexus-static-data.s3.us-east-1.amazonaws.com"
+	urls := make([]string, 0, 4)
+	for i := 1; i <= 4; i++ {
+		urls = append(urls, fmt.Sprintf("%s/mutationassessor_v4_%d.tsv.gz", base, i))
+	}
+	return urls
+}
+
+// MutationAssessorFiles returns the downloaded Mutation Assessor files, in
+// the order they should be loaded.
+func MutationAssessorFiles(rawDir string) []string {
+	paths := make([]string, 0, 4)
+	for _, u := range mutationAssessorURLs() {
+		paths = append(paths, filepath.Join(rawDir, filepath.Base(u)))
+	}
+	return paths
+}
+
+// getHotspotsURLs returns the candidate URLs for the cancer hotspots table,
+// most current first. The importer renamed the file when Cancer Hotspots v3
+// rows were folded in, and an older importer bundle still carries the old
+// name, so both are tried; either way it is saved locally as HotspotsFileName.
+func getHotspotsURLs(assembly string) []string {
+	return []string{
+		importerExportURL(assembly, "hotspots_v2_v3_and_3d.txt"),
+		importerExportURL(assembly, HotspotsFileName),
+	}
+}
+
+// getEnsemblTranscriptsURL returns the download URL for the Ensembl
+// transcript records the /ensembl endpoints serve.
+func getEnsemblTranscriptsURL(assembly string) string {
+	return importerExportURL(assembly, EnsemblTranscriptsFileName)
+}
+
+// getAnnotationVersionURL returns the URL of the per-source version table
+// genome-nexus serves at /version.
+func getAnnotationVersionURL(assembly string) string {
+	return importerExportURL(assembly, "annotation_version.txt")
 }
 
 // getPfamURLs returns the download URLs for pfamA.txt and ensembl_biomart_pfam.txt.
@@ -605,6 +975,31 @@ func getPfamURLs(assembly string) (pfamAURL, biomartURL string) {
 		biomartURL = base + "/grch38_ensembl95/input/ensembl_biomart_pfam.txt"
 	}
 	return
+}
+
+// getEnsemblCoreURLs returns the three core tables a release's gene table is
+// built from. The GRCh37 copies live under the assembly's own path on the
+// Ensembl FTP site and are frozen per release, as the VEP cache is.
+func getEnsemblCoreURLs(assembly string) (geneURL, xrefURL, externalDBURL string) {
+	base := ensemblCoreBaseURL(assembly)
+	return base + "/gene.txt.gz", base + "/xref.txt.gz", base + "/external_db.txt.gz"
+}
+
+// getEnsemblMiRNAURLs names the three core tables that between them say where
+// the mature product of a microRNA sits along its precursor.
+func getEnsemblMiRNAURLs(assembly string) (transcriptURL, attribURL, attribTypeURL string) {
+	base := ensemblCoreBaseURL(assembly)
+	return base + "/transcript.txt.gz", base + "/transcript_attrib.txt.gz", base + "/attrib_type.txt.gz"
+}
+
+// ensemblCoreBaseURL is where the release's own MySQL dumps live. It is the
+// release the VEP cache was built from, so what it records is what VEP
+// reports.
+func ensemblCoreBaseURL(assembly string) string {
+	if strings.ToUpper(assembly) != "GRCH37" {
+		return "https://ftp.ensembl.org/pub/release-111/mysql/homo_sapiens_core_111_38"
+	}
+	return "https://ftp.ensembl.org/pub/grch37/release-111/mysql/homo_sapiens_core_111_37"
 }
 
 // FindGENCODEFiles looks for GENCODE files in the default location.

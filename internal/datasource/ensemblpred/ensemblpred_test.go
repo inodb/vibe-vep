@@ -107,7 +107,7 @@ func setupTestDB(t *testing.T) *Store {
 	// PP2 pred=0 (probably_damaging), score=998 (0.998).
 	pp2Matrix := buildTestMatrix(11, 1, 0, 998)
 	_, err = db.Exec(`INSERT INTO predictions (md5, analysis, matrix) VALUES (?, ?, ?)`,
-		"abc123", "polyphen_humdiv", pp2Matrix)
+		"abc123", "polyphen_humvar", pp2Matrix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestLookupPolyPhen(t *testing.T) {
 	store := setupTestDB(t)
 	defer store.Close()
 
-	p, ok := store.Lookup("abc123", "polyphen_humdiv", 12, 'C')
+	p, ok := store.Lookup("abc123", "polyphen_humvar", 12, 'C')
 	if !ok {
 		t.Fatal("expected PP2 hit")
 	}
@@ -286,10 +286,10 @@ func TestRealEnsemblDB(t *testing.T) {
 
 	// Also verify PolyPhen works.
 	var pp2MD5 string
-	store.db.QueryRow("SELECT md5 FROM predictions WHERE analysis='polyphen_humdiv' LIMIT 1").Scan(&pp2MD5)
+	store.db.QueryRow("SELECT md5 FROM predictions WHERE analysis='polyphen_humvar' LIMIT 1").Scan(&pp2MD5)
 	pp2Hits := 0
 	for _, aa := range aaOrder {
-		if _, ok := store.Lookup(pp2MD5, "polyphen_humdiv", 1, aa); ok {
+		if _, ok := store.Lookup(pp2MD5, "polyphen_humvar", 1, aa); ok {
 			pp2Hits++
 		}
 	}

@@ -21,6 +21,31 @@ type MAFWriter struct {
 	sourceKeys  []string // pre-built Extra map keys for source columns
 	replace     bool
 	excludeCols map[string]bool // columns to exclude from output
+	delimiter   string
+}
+
+// SetDelimiter writes the output with the separator the input used, so a
+// comma separated file does not come back half tab separated.
+func (m *MAFWriter) SetDelimiter(d rune) {
+	m.delimiter = string(d)
+}
+
+// sep is the separator to write between cells.
+func (m *MAFWriter) sep() string {
+	if m.delimiter == "" {
+		return "\t"
+	}
+	return m.delimiter
+}
+
+// quoted wraps a cell that would otherwise break the separator it is written
+// with. Only a comma separated file can need this; a tab never appears
+// inside a cell.
+func (m *MAFWriter) quoted(cell string) string {
+	if m.sep() != "," || !strings.ContainsAny(cell, `,"`+"\n") {
+		return cell
+	}
+	return `"` + strings.ReplaceAll(cell, `"`, `""`) + `"`
 }
 
 // NewMAFWriter creates a new MAF writer that preserves all original columns.
@@ -66,16 +91,16 @@ func (m *MAFWriter) WriteHeader() error {
 			if m.excludeCols[col.Name] {
 				continue
 			}
-			header += "\tvibe." + col.Name
+			header += m.sep() + "vibe." + col.Name
 		}
 	}
 
 	// all_effects column (before source columns)
 	if !m.excludeCols["all_effects"] {
 		if m.replace {
-			header += "\tall_effects"
+			header += m.sep() + "all_effects"
 		} else {
-			header += "\tvibe.all_effects"
+			header += m.sep() + "vibe.all_effects"
 		}
 	}
 
@@ -85,15 +110,15 @@ func (m *MAFWriter) WriteHeader() error {
 		for _, col := range src.Columns() {
 			if name == "" {
 				if m.replace {
-					header += "\t" + col.Name
+					header += m.sep() + col.Name
 				} else {
-					header += "\tvibe." + col.Name
+					header += m.sep() + "vibe." + col.Name
 				}
 			} else {
 				if m.replace {
-					header += "\t" + name + "." + col.Name
+					header += m.sep() + name + "." + col.Name
 				} else {
-					header += "\tvibe." + name + "." + col.Name
+					header += m.sep() + "vibe." + name + "." + col.Name
 				}
 			}
 		}
@@ -141,7 +166,10 @@ func (m *MAFWriter) writeRowAppend(rawFields []string, ann *annotate.Annotation,
 		row = append(row, val)
 	}
 
-	_, err := m.w.WriteString(strings.Join(row, "\t") + "\n")
+	for i := range row {
+		row[i] = m.quoted(row[i])
+	}
+	_, err := m.w.WriteString(strings.Join(row, m.sep()) + "\n")
 	return err
 }
 
@@ -189,7 +217,10 @@ func (m *MAFWriter) writeRowReplace(rawFields []string, ann *annotate.Annotation
 		row = append(row, val)
 	}
 
-	_, err := m.w.WriteString(strings.Join(row, "\t") + "\n")
+	for i := range row {
+		row[i] = m.quoted(row[i])
+	}
+	_, err := m.w.WriteString(strings.Join(row, m.sep()) + "\n")
 	return err
 }
 

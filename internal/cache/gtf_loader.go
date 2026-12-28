@@ -12,9 +12,18 @@ import (
 	"strings"
 )
 
-// utr3ScanBases is how much 3'UTR to retain per transcript for stop-codon
-// scanning after a frameshift. See the measurement note at its use site.
-const utr3ScanBases = 1500
+// UTR3ScanBases is how much 3'UTR to retain per transcript.
+//
+// Two things need it. Stop-codon scanning after a frameshift was what set it
+// first, and 1500 covered that: the furthest new stop found against VEP111
+// sits 375 codons downstream. Naming an insertion in the 3'UTR needs it too,
+// and reaches further -- a duplication past the end of what is kept can only
+// be written as an insertion, since there is no sequence to recognise it in.
+//
+// 5000 was measured rather than guessed: of the 3'UTR duplications vibe-vep
+// was still getting wrong, every one sat below *5000, and none below *1500.
+// UTR3ScanBases is exported so the cache fingerprint can cover it.
+const UTR3ScanBases = 5000
 
 // GTFLoader loads transcript data from GENCODE GTF files.
 type GTFLoader struct {
@@ -63,12 +72,34 @@ func (l *GTFLoader) loadGTF(c *Cache, filterChrom string) error {
 		return err
 	}
 
-	// Add transcripts to cache
+	addInGenomicOrder(c, transcripts)
+	return nil
+}
+
+// addInGenomicOrder adds transcripts to the cache in genomic order. parseGTF
+// returns a map, and ranging over one gives a different order in every
+// process: that order reaches the interval tree, and from there the order of
+// all_effects and the tie-break between equally ranked transcripts. Frozen
+// into the transcript cache at prepare time, it made two installs built from
+// the same GTF answer differently -- which is how this was found.
+func addInGenomicOrder(c *Cache, transcripts map[string]*Transcript) {
+	ordered := make([]*Transcript, 0, len(transcripts))
 	for _, t := range transcripts {
+		ordered = append(ordered, t)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.Start != b.Start {
+			return a.Start < b.Start
+		}
+		if a.End != b.End {
+			return a.End < b.End
+		}
+		return a.ID < b.ID
+	})
+	for _, t := range ordered {
 		c.AddTranscript(t)
 	}
-
-	return nil
 }
 
 // gtfFeature represents a parsed GTF line.
@@ -130,12 +161,13 @@ func (l *GTFLoader) parseGTF(reader io.Reader, filterChrom string) (map[string]*
 				GeneID:             stripVersion(feat.attributes["gene_id"]),
 				GeneName:           feat.attributes["gene_name"],
 				ProteinID:          stripVersion(feat.attributes["protein_id"]),
+				ProteinIDVersion:   versionSuffix(feat.attributes["protein_id"]),
 				HGNCId:             feat.attributes["hgnc_id"],
 				Chrom:              feat.chrom,
 				Start:              feat.start,
 				End:                feat.end,
 				Strand:             parseStrand(feat.strand),
-				Biotype:            feat.attributes["transcript_type"],
+				Biotype:            ensemblBiotype(feat.attributes["transcript_type"]),
 				IsCanonicalMSK:     isEnsemblCanonical, // default to GTF tag, overridden by biomart
 				IsCanonicalEnsembl: isEnsemblCanonical,
 			}
@@ -365,11 +397,34 @@ func parseStrand(s string) int8 {
 
 // stripVersion removes the version suffix from an Ensembl ID.
 // e.g., "ENST00000456328.2" -> "ENST00000456328"
+// versionSuffix returns the ".N" part of a versioned Ensembl id, without the
+// dot, or "" when the id carries no version.
+func versionSuffix(id string) string {
+	if idx := strings.LastIndex(id, "."); idx != -1 {
+		return id[idx+1:]
+	}
+	return ""
+}
+
 func stripVersion(id string) string {
 	if idx := strings.LastIndex(id, "."); idx != -1 {
 		return id[:idx]
 	}
 	return id
+}
+
+// ensemblBiotype spells a GENCODE v19 transcript_type the way the Ensembl
+// release we are compared against spells it.
+//
+// Of the 37 biotypes in the v19 GTF only one was respelled afterwards:
+// 3prime_overlapping_ncrna became 3prime_overlapping_ncRNA. Passing the GTF
+// value through unchanged left 100 transcripts reporting a biotype no current
+// Ensembl release uses.
+func ensemblBiotype(biotype string) string {
+	if biotype == "3prime_overlapping_ncrna" {
+		return "3prime_overlapping_ncRNA"
+	}
+	return biotype
 }
 
 // normalizeChrom normalizes chromosome names by removing "chr" prefix.
@@ -383,15 +438,15 @@ func normalizeChrom(chrom string) string {
 
 // GENCODELoader combines GTF and FASTA loaders for complete annotation data.
 type GENCODELoader struct {
-	gtfPath                string
-	fastaPath              string
-	gtf                    *GTFLoader
-	fasta                  *FASTALoader
-	mskCanonicalOverrides  CanonicalOverrides
-	ensCanonicalOverrides  CanonicalOverrides
-	entrezGeneIDs          GeneEntrezMap
-	refSeqIDs              map[string][]string
-	genomePath             string
+	gtfPath               string
+	fastaPath             string
+	gtf                   *GTFLoader
+	fasta                 *FASTALoader
+	mskCanonicalOverrides CanonicalOverrides
+	ensCanonicalOverrides CanonicalOverrides
+	entrezGeneIDs         GeneEntrezMap
+	refSeqIDs             map[string][]string
+	genomePath            string
 }
 
 // SetGenomePath supplies a genomic FASTA used only to copy short intron windows
@@ -503,7 +558,7 @@ func (l *GENCODELoader) Load(c *Cache) error {
 				// against VEP111 the furthest new stop sits 375 codons (1125bp)
 				// downstream, and 300bp resolved none of those 168 variants.
 				// Offsets here are relative to the unpadded CDS.
-				if extended := l.fasta.GetCDSPlusDownstream(t.ID, utr3ScanBases); extended != "" && len(extended) > rawCDSLen {
+				if extended := l.fasta.GetCDSPlusDownstream(t.ID, UTR3ScanBases); extended != "" && len(extended) > rawCDSLen {
 					t.UTR3Sequence = extended[rawCDSLen:]
 				}
 			}

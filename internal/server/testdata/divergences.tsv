@@ -1,0 +1,17 @@
+# Sanctioned departures from the deployed genome-nexus.
+#
+# The acceptance bar is to match the deployed genome-nexus everywhere except
+# where it carries a VEP defect we have decided to stay correct about. Every
+# such decision belongs here, with the issue that documents it, so that the
+# parity report can count it apart from the differences we do not yet
+# understand. Adding a row is a decision, not a fix: it needs review, because
+# a class listed here stops being measured as a gap.
+#
+# field       matches any field path ending in this, so one row covers both
+#             transcript_consequences[].hgvsc and the annotation summary's.
+# oracle_op   the HGVS operator in the oracle's value, "sub" where it has none.
+# ours_op     the same for ours.
+# expected    the cell count when the row was written, for drift.
+#
+# id	field	oracle_op	ours_op	expected	issue	reason
+ensembl-1609	hgvsc	ins	dup	25540	https://github.com/Ensembl/ensembl-vep/issues/1609	A duplication on the reverse strand is reported as an insertion. Introduced in VEP 110 and closed as a duplicate of #1488, so it is still open in VEP 111. HGVS requires dup wherever the inserted sequence copies the bases immediately 5' of it, on either strand, and NM_017617.5 NOTCH1 is the worked example. We write dup.

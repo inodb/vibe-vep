@@ -11,9 +11,53 @@ import (
 // FormatHGVSc formats the HGVS coding DNA notation for a variant on a transcript.
 // Returns empty string for non-coding transcripts or upstream/downstream variants.
 //
+// A name is withheld when any position in it could not be written. The
+// positions come from genomicToHGVScPos, which gives back nothing for a
+// position the transcript does not have, and a name assembled around that
+// gap reads n.458_del -- a deletion whose end nobody could number. Most of
+// the paths below already check; this catches the rest, where a 3' shift
+// walks an end off the transcript after the span itself was found to be
+// inside it.
+func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult, refs ...Reference) string {
+	name := formatHGVSc(v, t, result, refs...)
+	if name != "" && !positionsAreComplete(name) {
+		return ""
+	}
+	return name
+}
+
+// positionsAreComplete reports whether every position a c. name needs was
+// actually written. A position begins with a digit, a "*" for the 3'UTR or a
+// "-" for the 5'UTR, and one ends on a digit wherever a range follows.
+func positionsAreComplete(name string) bool {
+	dot := strings.IndexByte(name, '.')
+	if dot < 0 || dot+1 >= len(name) || !startsAPosition(name[dot+1]) {
+		return false
+	}
+	for i := dot + 1; i < len(name); i++ {
+		if name[i] != '_' {
+			continue
+		}
+		if i+1 >= len(name) || !startsAPosition(name[i+1]) {
+			return false
+		}
+		if !isDigitByte(name[i-1]) {
+			return false
+		}
+	}
+	return true
+}
+
+func startsAPosition(c byte) bool {
+	return isDigitByte(c) || c == '*' || c == '-'
+}
+
+func isDigitByte(c byte) bool { return c >= '0' && c <= '9' }
+
 // The function is optimized for minimal allocations on CDS-based paths (SNV, deletion,
 // insertion) by using stack-allocated buffers and lazy computation of reverse complement.
-func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult) string {
+func formatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult, refs ...Reference) string {
+	ref := firstReference(refs)
 	if t == nil || v == nil || result == nil {
 		return ""
 	}
@@ -24,14 +68,30 @@ func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult)
 		return ""
 	}
 
-	// A variant whose first base lies outside the transcript has no c.
-	// coordinate to start from, and VEP emits no HGVSc for one: RAD51C
-	// 17:56769924 deletes 91 bases ending inside exon 1 and VEP leaves the
-	// field empty while still reporting coding_sequence_variant,
-	// 5_prime_UTR_variant. Extrapolating a coordinate from the nearest exon,
-	// as genomicToHGVScPos will happily do, invents a position the transcript
-	// does not have.
-	if !t.Contains(v.Pos) {
+	// VEP describes a variant at the transcript level only while the WHOLE
+	// span is inside the transcript. RAD51C 17:56769924 deletes 91 bases
+	// ending inside exon 1 and VEP leaves the field empty while still
+	// reporting coding_sequence_variant, 5_prime_UTR_variant. Extrapolating a
+	// coordinate from the nearest exon, as genomicToHGVScPos will happily do,
+	// invents a position the transcript does not have.
+	//
+	// Testing only the first base left the other end free to run off: 736
+	// cells carried a name VEP does not give, among them
+	// ENST00000433400 c.14-110_39+319del and ENST00000574684 n.1-684_15del.
+	// Over 2,671 sampled consequences the rule is exact in both directions --
+	// 1,854 spans inside the transcript are named, and all 817 that reach
+	// past an end are not, with VEP dropping cdna, cds, codons and hgvsp
+	// along with the name and keeping only hgvsg and the terms.
+	// An insertion carries no reference bases at all -- ToVariant turns the
+	// MAF "-" into an empty string -- so its span is the one position it
+	// sits at. Taking Pos+len(Ref)-1 for one reads a base before it and
+	// withdrew the name from every insertion at a transcript's first base:
+	// ENST00000504915 starts at 5:112157646 and c.4dup is inserted there.
+	last := v.Pos
+	if len(v.Ref) > 0 {
+		last = v.Pos + int64(len(v.Ref)) - 1
+	}
+	if !t.Contains(v.Pos) || !t.Contains(last) {
 		return ""
 	}
 
@@ -59,7 +119,7 @@ func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult)
 	if !v.IsIndel() {
 		// No change (ref==alt): HGVS uses "=" notation
 		if v.Ref == v.Alt {
-			startPosStr := genomicToHGVScPos(v.Pos, t)
+			startPosStr := genomicToHGVScPos(v.Pos, t, len(v.Ref) == 1)
 			if startPosStr == "" {
 				return ""
 			}
@@ -71,7 +131,13 @@ func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult)
 			ref = ReverseComplement(ref)
 			alt = ReverseComplement(alt)
 		}
-		startPosStr := genomicToHGVScPos(v.Pos, t)
+		// Only the single-base substitution is written in VEP's padded
+		// numbering. The multi-base forms below -- delins and inv -- are
+		// named like every other edit, which the first pass at reportedCDS
+		// got wrong by treating the whole non-indel branch as one: 635
+		// delins cells and 18 inv cells carried the padding VEP leaves off,
+		// ENST00000581790 c.187_188delinsTA against our c.189_190delinsTA.
+		startPosStr := genomicToHGVScPos(v.Pos, t, len(v.Ref) == 1)
 		if startPosStr == "" {
 			return ""
 		}
@@ -81,7 +147,7 @@ func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult)
 		}
 		// MNV: multi-nucleotide changes must use delins per HGVS
 		// (substitution is defined as exactly one nucleotide replaced by one)
-		endPosStr := genomicToHGVScPos(v.Pos+int64(len(v.Ref))-1, t)
+		endPosStr := genomicToHGVScPos(v.Pos+int64(len(v.Ref))-1, t, false)
 		if t.IsReverseStrand() {
 			startPosStr, endPosStr = endPosStr, startPosStr
 		}
@@ -111,16 +177,16 @@ func FormatHGVSc(v *vcf.Variant, t *cache.Transcript, result *ConsequenceResult)
 	// alt begins with the ref, so it read that as inserting a single G and
 	// dropped the C>G substitution entirely. VEP calls it c.8067delinsGG.
 	if altLen > refLen && !isDelIns(v.Ref, v.Alt) {
-		return formatHGVScInsertion(v, t, prefix, refLen, altLen, result)
+		return formatHGVScInsertion(v, t, prefix, refLen, altLen, result, ref)
 	}
 
-	return formatHGVScDeletion(v, t, prefix, refLen, altLen, result)
+	return formatHGVScDeletion(v, t, prefix, refLen, altLen, result, ref)
 }
 
 // formatHGVScInsertion handles the insertion path of FormatHGVSc.
 // It computes the inserted sequence on the coding strand using a stack buffer
 // to avoid allocations from ReverseComplement.
-func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, refLen, altLen int, result *ConsequenceResult) string {
+func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, refLen, altLen int, result *ConsequenceResult, ref Reference) string {
 	insLen := altLen - refLen
 
 	// Compute inserted sequence on coding strand into a stack buffer.
@@ -232,7 +298,7 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 		dupStart := shiftedIdx - seqLen + 1
 		if dupStart >= 0 && shiftedIdx+1 <= len(t.CDSSequence) &&
 			t.CDSSequence[dupStart:shiftedIdx+1] == string(seq) {
-			return cdsPosRangeStr(dupStart+1, shiftedIdx+1, "dup")
+			return cdsPosRangeStr(dupStart+1, shiftedIdx+1, "dup", t)
 		}
 
 		// Check dup: inserted bases match following bases at shifted position
@@ -240,7 +306,7 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 		afterEnd := afterStart + seqLen
 		if afterStart >= 0 && afterEnd <= len(t.CDSSequence) &&
 			t.CDSSequence[afterStart:afterEnd] == string(seq) {
-			return cdsPosRangeStr(afterStart+1, afterEnd, "dup")
+			return cdsPosRangeStr(afterStart+1, afterEnd, "dup", t)
 		}
 
 		// The two CDS bases the insertion sits between are consecutive
@@ -261,8 +327,8 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 					anchorG = g
 				}
 			}
-			afterStr := genomicToHGVScPos(anchorG, t)
-			beforeStr := genomicToHGVScPos(anchorG+step, t)
+			afterStr := genomicToHGVScPos(anchorG, t, false)
+			beforeStr := genomicToHGVScPos(anchorG+step, t, false)
 			if afterStr != "" && beforeStr != "" {
 				return prefix + afterStr + "_" + beforeStr + "ins" + string(seq)
 			}
@@ -272,17 +338,17 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 		if shiftedIdx+2 <= len(t.CDSSequence) {
 			var buf [128]byte
 			n := copy(buf[:], "c.")
-			n += putInt64(buf[n:], int64(shiftedIdx+1))
+			n += putInt64(buf[n:], reportedCDS(int64(shiftedIdx+1), t))
 			buf[n] = '_'
 			n++
-			n += putInt64(buf[n:], int64(shiftedIdx+2))
+			n += putInt64(buf[n:], reportedCDS(int64(shiftedIdx+2), t))
 			n += copy(buf[n:], "ins")
 			n += copy(buf[n:], seq)
 			return string(buf[:n])
 		}
 		// Insertion at end of CDS: second flanking position is *1 (3'UTR)
 		if shiftedIdx+1 == len(t.CDSSequence) {
-			return prefix + strconv.FormatInt(int64(shiftedIdx+1), 10) + "_*1ins" + string(seq)
+			return prefix + strconv.FormatInt(reportedCDS(int64(shiftedIdx+1), t), 10) + "_*1ins" + string(seq)
 		}
 	}
 
@@ -318,9 +384,19 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 	dup := checkDuplication(v, t, insertedSeq)
 	if dup.isDup {
 		if dup.cdsStart == dup.cdsEnd {
-			return "c." + strconv.FormatInt(dup.cdsStart, 10) + "dup"
+			return "c." + strconv.FormatInt(reportedCDS(dup.cdsStart, t), 10) + "dup"
 		}
-		return "c." + strconv.FormatInt(dup.cdsStart, 10) + "_" + strconv.FormatInt(dup.cdsEnd, 10) + "dup"
+		return "c." + strconv.FormatInt(reportedCDS(dup.cdsStart, t), 10) + "_" +
+			strconv.FormatInt(reportedCDS(dup.cdsEnd, t), 10) + "dup"
+	}
+
+	// The same question again, past the stop codon. checkDuplication works in
+	// CDS coordinates, which a 3'UTR position does not have, so an insertion
+	// there was always written as one however plainly it duplicated its
+	// neighbour.
+	if name, k, ok := duplicationInUTR3(v, t, insertedSeq); ok {
+		result.HGVSOffset += k
+		return prefix + name
 	}
 
 	// Check for duplication at splice junctions where one flanking position
@@ -335,9 +411,10 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 
 	if sjDup := checkSpliceJunctionDup(v, t, insertedSeq); sjDup.isDup {
 		if sjDup.cdsStart == sjDup.cdsEnd {
-			return "c." + strconv.FormatInt(sjDup.cdsStart, 10) + "dup"
+			return "c." + strconv.FormatInt(reportedCDS(sjDup.cdsStart, t), 10) + "dup"
 		}
-		return "c." + strconv.FormatInt(sjDup.cdsStart, 10) + "_" + strconv.FormatInt(sjDup.cdsEnd, 10) + "dup"
+		return "c." + strconv.FormatInt(reportedCDS(sjDup.cdsStart, t), 10) + "_" +
+			strconv.FormatInt(reportedCDS(sjDup.cdsEnd, t), 10) + "dup"
 	}
 
 	// Both flanks intronic: shift and test for a duplication against the
@@ -358,17 +435,51 @@ func formatHGVScInsertion(v *vcf.Variant, t *cache.Transcript, prefix string, re
 	// c.1047+2_1047+3insTT where vibe-vep wrote c.1047+1_1047+2insTT, and
 	// c.1047+1_1047+2insTT.
 	//
-	// Calling the result a duplication where the shifted bases repeat what
-	// they now follow is left alone: it is HGVS-correct and VEP does it on
-	// the forward strand (RBM10 c.-71dup), but on the reverse strand VEP
-	// writes ins, and turning it on here adds 29 of those divergences --
-	// the same reverse-strand duplication question already settled for the
-	// coding sequence.
-	shifted, insAfterPos, k := genomicInsertionShift(insAfterPos, step, insertedSeq, t)
+	shifted, insAfterPos, k := genomicInsertionShift(insAfterPos, step, insertedSeq, t, ref)
 	result.HGVSOffset += k
-	afterStr := genomicToHGVScPos(insAfterPos, t)
-	beforeStr := genomicToHGVScPos(insAfterPos+step, t)
+
+	// Inserted bases that repeat what they now follow are a duplication, and
+	// HGVS names them as one. VEP agrees wherever it shifts the same way, so
+	// this closes the cases it writes as dup and leaves the reverse-strand
+	// ones it writes as ins, which is the duplication question already
+	// settled for the coding sequence.
+	if dup := insertionAsDup(insAfterPos, step, shifted, t, prefix, ref); dup != "" {
+		return dup
+	}
+
+	afterStr := genomicToHGVScPos(insAfterPos, t, false)
+	beforeStr := genomicToHGVScPos(insAfterPos+step, t, false)
 	return prefix + afterStr + "_" + beforeStr + "ins" + shifted
+}
+
+// insertionAsDup names an insertion as a duplication where the bases it
+// inserts repeat the ones immediately before it in transcript order, or
+// returns the empty string where they do not.
+//
+// insAfter is the position the insertion follows and step the transcript's
+// direction, so the repeated run ends at insAfter and reaches back
+// len(seq)-1 bases against the step.
+func insertionAsDup(insAfter, step int64, seq string, t *cache.Transcript, prefix string, ref Reference) string {
+	if seq == "" {
+		return ""
+	}
+	ref = buffered(ref)
+	n := int64(len(seq))
+	dupStart := insAfter - (n-1)*step
+	for i := int64(0); i < n; i++ {
+		b, ok := codingBaseAt(dupStart+i*step, t, ref)
+		if !ok || b != seq[i] {
+			return ""
+		}
+	}
+	startStr, endStr := genomicToHGVScPos(dupStart, t, false), genomicToHGVScPos(insAfter, t, false)
+	if startStr == "" || endStr == "" {
+		return ""
+	}
+	if startStr == endStr {
+		return prefix + startStr + "dup"
+	}
+	return prefix + startStr + "_" + endStr + "dup"
 }
 
 // ProteinUndescribableHGVSc reports whether VEP declines to name a protein
@@ -466,7 +577,7 @@ func isInversion(ref, alt string) bool {
 // formatHGVScDeletion handles the deletion (and delins) path of FormatHGVSc.
 // It avoids calling ReverseComplement for the ref/alt at the top since the
 // deletion CDS path only needs CDS positions and possibly RC of the extra alt bases.
-func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, refLen, altLen int, result *ConsequenceResult) string {
+func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, refLen, altLen int, result *ConsequenceResult, ref Reference) string {
 	// Compute actual shared prefix length on genomic strand
 	sharedLen := 0
 	for sharedLen < refLen && sharedLen < altLen && v.Ref[sharedLen] == v.Alt[sharedLen] {
@@ -522,11 +633,11 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 			// Write RC of extra alt directly into the output buffer for reverse strand.
 			var buf [128]byte
 			n := copy(buf[:], "c.")
-			n += putInt64(buf[n:], delStartCDS)
+			n += putInt64(buf[n:], reportedCDS(delStartCDS, t))
 			if delStartCDS != delEndCDS {
 				buf[n] = '_'
 				n++
-				n += putInt64(buf[n:], delEndCDS)
+				n += putInt64(buf[n:], reportedCDS(delEndCDS, t))
 			}
 			n += copy(buf[n:], "delins")
 			if t.IsReverseStrand() {
@@ -555,7 +666,7 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 			if g := genomicSpanCodons(v, t, delStartCDS, delEndCDS); g != "" {
 				result.CodonChange = g
 			}
-			return formatDeletionAcrossDonor(sc, ee, k)
+			return formatDeletionAcrossDonor(sc, ee, k, t)
 		}
 
 		// Pure deletion: apply 3' shift (stops at exon boundary)
@@ -571,14 +682,14 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 		// sequence this one cannot.
 		if sEnd == len(t.CDSSequence)-1 {
 			k := genomicDeletionShift(delStartGenomic, delEndGenomic, t,
-				func(pos int64) (byte, bool) { return refAlleleBase(pos, v, t) })
+				func(pos int64) (byte, bool) { return refAlleleBase(pos, v, t) }, ref)
 			if k > sStart-int(delStartCDS-1) {
 				d := int64(k)
 				if t.IsReverseStrand() {
 					d = -d
 				}
 				gs, ge := delStartGenomic+d, delEndGenomic+d
-				startStr, endStr := genomicToHGVScPos(gs, t), genomicToHGVScPos(ge, t)
+				startStr, endStr := genomicToHGVScPos(gs, t, false), genomicToHGVScPos(ge, t, false)
 				if startStr != "" && endStr != "" {
 					result.HGVSOffset = k
 					result.CodonChange = formatCodonChangeCDS(t.CDSSequence, delStartCDS, delEndCDS, "")
@@ -600,7 +711,7 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 			int64(sEnd+1-result.HGVSOffset)); g != "" {
 			result.CodonChange = g
 		}
-		return cdsPosRangeStr(sStart+1, sEnd+1, "del")
+		return cdsPosRangeStr(sStart+1, sEnd+1, "del", t)
 	}
 
 	// Before falling back, a purely intronic pure deletion may still 3'-shift
@@ -608,7 +719,7 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 	if len(extraAlt) == 0 {
 		if sStart, sEnd, k := shiftedIntronicDelCDS(v, t); sStart > 0 {
 			result.HGVSOffset = k
-			return cdsPosRangeStr(int(sStart), int(sEnd), "del")
+			return cdsPosRangeStr(int(sStart), int(sEnd), "del", t)
 		}
 	}
 
@@ -628,7 +739,7 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 		// of the same rule; they answer only where the genomic one has no
 		// sequence to compare and returns nothing.
 		k := genomicDeletionShift(delStartGenomic, delEndGenomic, t,
-			func(pos int64) (byte, bool) { return refAlleleBase(pos, v, t) })
+			func(pos int64) (byte, bool) { return refAlleleBase(pos, v, t) }, ref)
 		if k == 0 {
 			k, _ = straddlingDeletionShift(v, t)
 		}
@@ -651,18 +762,18 @@ func formatHGVScDeletion(v *vcf.Variant, t *cache.Transcript, prefix string, ref
 		}
 	}
 
-	delStartStr := genomicToHGVScPos(delStartGenomic, t)
+	delStartStr := genomicToHGVScPos(delStartGenomic, t, false)
 	if len(codingExtraAlt) > 0 {
 		if delStartGenomic == delEndGenomic {
 			return prefix + delStartStr + "delins" + codingExtraAlt
 		}
-		delEndStr := genomicToHGVScPos(delEndGenomic, t)
+		delEndStr := genomicToHGVScPos(delEndGenomic, t, false)
 		return prefix + delStartStr + "_" + delEndStr + "delins" + codingExtraAlt
 	}
 	if delStartGenomic == delEndGenomic {
 		return prefix + delStartStr + "del"
 	}
-	delEndStr := genomicToHGVScPos(delEndGenomic, t)
+	delEndStr := genomicToHGVScPos(delEndGenomic, t, false)
 	return prefix + delStartStr + "_" + delEndStr + "del"
 }
 
@@ -774,9 +885,9 @@ func insertionShiftIntronToExon(v *vcf.Variant, t *cache.Transcript, insertedSeq
 	// twelve bases, five of them intronic -- as c.2290_2291insTCCAGGAAGCCT.
 	axisPos := func(p int64) string {
 		if p >= eCDS {
-			return strconv.FormatInt(p, 10)
+			return strconv.FormatInt(reportedCDS(p, t), 10)
 		}
-		return strconv.FormatInt(eCDS, 10) + "-" + strconv.FormatInt(eCDS-p, 10)
+		return strconv.FormatInt(reportedCDS(eCDS, t), 10) + "-" + strconv.FormatInt(eCDS-p, 10)
 	}
 	if match {
 		if L == 1 {
@@ -784,7 +895,8 @@ func insertionShiftIntronToExon(v *vcf.Variant, t *cache.Transcript, insertedSeq
 		}
 		return "c." + axisPos(start) + "_" + axisPos(end) + "dup", k, true
 	}
-	return "c." + strconv.FormatInt(end, 10) + "_" + strconv.FormatInt(end+1, 10) + "ins" + rotated, k, true
+	return "c." + strconv.FormatInt(reportedCDS(end, t), 10) + "_" +
+		strconv.FormatInt(reportedCDS(end+1, t), 10) + "ins" + rotated, k, true
 }
 
 // insertionShiftIntoIntron continues an insertion's 3' shift past the end of an
@@ -859,9 +971,9 @@ func formatInsertionInIntron(rotated []byte, exon *cache.Exon, t *cache.Transcri
 	}
 	pos := func(p int64) string {
 		if p <= exonEndCDS {
-			return strconv.FormatInt(p, 10)
+			return strconv.FormatInt(reportedCDS(p, t), 10)
 		}
-		return strconv.FormatInt(exonEndCDS, 10) + "+" + strconv.FormatInt(p-exonEndCDS, 10)
+		return strconv.FormatInt(reportedCDS(exonEndCDS, t), 10) + "+" + strconv.FormatInt(p-exonEndCDS, 10)
 	}
 
 	end := exonEndCDS + int64(k)
@@ -1142,17 +1254,17 @@ func deletionShiftIntoIntron(v *vcf.Variant, t *cache.Transcript) (startCDS, exo
 
 // formatDeletionAcrossDonor renders a deletion that has shifted k bases past the
 // end of an exon, keeping whatever exonic part remains.
-func formatDeletionAcrossDonor(startCDS, exonEndCDS int64, k int) string {
+func formatDeletionAcrossDonor(startCDS, exonEndCDS int64, k int, t *cache.Transcript) string {
 	if startCDS <= exonEndCDS {
 		// Part of the deletion is still exonic: c.START_EXONEND+k del
-		return "c." + strconv.FormatInt(startCDS, 10) + "_" +
-			strconv.FormatInt(exonEndCDS, 10) + "+" + strconv.Itoa(k) + "del"
+		return "c." + strconv.FormatInt(reportedCDS(startCDS, t), 10) + "_" +
+			strconv.FormatInt(reportedCDS(exonEndCDS, t), 10) + "+" + strconv.Itoa(k) + "del"
 	}
 	// Entirely intronic now: c.EXONEND+a_EXONEND+k del. Only the first
 	// coordinate carries the c. prefix -- repeating it for the second gave
 	// PTEN c.164+1_c.164+5del.
 	a := int(startCDS - exonEndCDS)
-	anchor := strconv.FormatInt(exonEndCDS, 10) + "+"
+	anchor := strconv.FormatInt(reportedCDS(exonEndCDS, t), 10) + "+"
 	if a == k {
 		return "c." + anchor + strconv.Itoa(k) + "del"
 	}
@@ -1288,14 +1400,14 @@ func shiftedIntronicDelCDS(v *vcf.Variant, t *cache.Transcript) (cdsStart, cdsEn
 
 // cdsPosRangeStr builds a CDS position string like "c.34del", "c.34_36del",
 // "c.35dup", etc. using a stack-allocated buffer for zero intermediate allocations.
-func cdsPosRangeStr(start, end int, suffix string) string {
+func cdsPosRangeStr(start, end int, suffix string, t *cache.Transcript) string {
 	var buf [64]byte
 	n := copy(buf[:], "c.")
-	n += putInt64(buf[n:], int64(start))
+	n += putInt64(buf[n:], reportedCDS(int64(start), t))
 	if start != end {
 		buf[n] = '_'
 		n++
-		n += putInt64(buf[n:], int64(end))
+		n += putInt64(buf[n:], reportedCDS(int64(end), t))
 	}
 	n += copy(buf[n:], suffix)
 	return string(buf[:n])
@@ -1319,12 +1431,40 @@ func shiftInsertionBuf(seq []byte, cdsAnchorIdx int, cdsSeq string, maxIdx int) 
 // genomicToHGVScPos converts a genomic position to an HGVSc position string.
 // For coding transcripts, returns strings like "76", "88+1", "89-2", "-14", "*6".
 // For non-coding transcripts, returns transcript-relative positions like "127", "42+5".
-func genomicToHGVScPos(pos int64, t *cache.Transcript) string {
+// reportedCDS is the coding position VEP writes where it does not count the
+// missing bases of a 5'-incomplete CDS.
+//
+// Internally c.1 is the first base of the notional complete first codon, so a
+// CDS position is also an index into the padded CDSSequence and codons read in
+// frame. VEP counts that way for one form only. Measured at a single base of
+// ENST00000430799, a cds_start_NF transcript padded by two:
+//
+//	substitution 1:27101468C>T  VEP c.1441C>T   ours c.1441C>T
+//	deletion     1:27101468C>-  VEP c.1439del   ours c.1441del
+//	intronic     1:27099128G>A  VEP c.231+5G>A  ours c.233+5G>A
+//
+// Same base, two different numbers from VEP, with hgvs_offset, protein_start
+// and codons identical on both sides -- so this is not 3' shifting. Over the
+// cohort the split is exact: of the hgvsc cells that differ, not one is a
+// plain exonic substitution, while 7,346 are intronic substitutions and the
+// rest indels.
+//
+// So the padding is kept for a plain exonic substitution, which already
+// agreed, and dropped everywhere else.
+func reportedCDS(cds int64, t *cache.Transcript) int64 {
+	return cds - int64(t.CDSStartOffset)
+}
+
+// genomicToHGVScPos renders the c. position of a genomic one. padExonic asks
+// for the numbering VEP uses on a plain exonic substitution; every other form
+// passes false. An intron anchor is never padded, whatever the caller asked
+// for, because VEP does not pad one even for a substitution.
+func genomicToHGVScPos(pos int64, t *cache.Transcript, padExonic bool) string {
 	// Check if position is in an exon
 	exon := t.FindExon(pos)
 	if exon != nil {
 		if t.IsProteinCoding() {
-			return exonicHGVScPos(pos, exon, t)
+			return exonicHGVScPos(pos, exon, t, padExonic)
 		}
 		return nonCodingExonicPos(pos, t)
 	}
@@ -1344,11 +1484,14 @@ func nonCodingExonicPos(pos int64, t *cache.Transcript) string {
 }
 
 // exonicHGVScPos returns the HGVSc position for an exonic position.
-func exonicHGVScPos(pos int64, exon *cache.Exon, t *cache.Transcript) string {
+func exonicHGVScPos(pos int64, exon *cache.Exon, t *cache.Transcript, padExonic bool) string {
 	// Check if in CDS
 	if exon.IsCoding() && pos >= exon.CDSStart && pos <= exon.CDSEnd {
 		cdsPos := GenomicToCDS(pos, t)
 		if cdsPos > 0 {
+			if !padExonic {
+				cdsPos = reportedCDS(cdsPos, t)
+			}
 			return strconv.FormatInt(cdsPos, 10)
 		}
 	}
@@ -1459,7 +1602,14 @@ func intronicHGVScPos(pos int64, t *cache.Transcript) string {
 		}
 	}
 
-	if upstreamExon == nil && downstreamExon == nil {
+	// An intron has an exon on both sides. A position with only one is not
+	// in an intron at all but off the end of the transcript, and VEP gives
+	// it no c. name: a 3' shift can walk a deletion in the last exon past
+	// the final base, and SMAD4 ENST00000452201 18:48584514del, which shifts
+	// five bases to 18:48584519del, is reported with no hgvsc rather than as
+	// the c.*306+5del that counting off the last exon would spell. There is
+	// no intron there to count into.
+	if upstreamExon == nil || downstreamExon == nil {
 		return ""
 	}
 
@@ -1479,10 +1629,6 @@ func intronicHGVScPos(pos int64, t *cache.Transcript) string {
 	// intron on the reverse strand and VEP writes c.2295+1C>T, not c.2296-1C>T.
 	useUpstream := true
 	switch {
-	case upstreamExon == nil:
-		useUpstream = false
-	case downstreamExon == nil:
-		useUpstream = true
 	case distToDownstream < distToUpstream:
 		useUpstream = false
 	case distToDownstream > distToUpstream:
@@ -1521,7 +1667,7 @@ func exonBoundaryHGVScPos(genomicPos int64, exon *cache.Exon, t *cache.Transcrip
 	if exon.IsCoding() && genomicPos >= exon.CDSStart && genomicPos <= exon.CDSEnd {
 		cdsPos := GenomicToCDS(genomicPos, t)
 		if cdsPos > 0 {
-			return strconv.FormatInt(cdsPos, 10)
+			return strconv.FormatInt(reportedCDS(cdsPos, t), 10)
 		}
 	}
 
@@ -1658,6 +1804,92 @@ func checkSpliceJunctionDup(v *vcf.Variant, t *cache.Transcript, insertedSeq str
 // Per HGVS convention, the inserted sequence must match either the bases
 // immediately before or immediately after the insertion point.
 // Returns the CDS positions of the duplicated bases for direct HGVS formatting.
+// duplicationInUTR3 reports an insertion in the 3'UTR that duplicates the
+// bases beside it, as "*163dup" or "*163_*164dup".
+//
+// The region is decided by asking genomicToHGVScPos what it would call the
+// anchor, so this cannot disagree with the position the notation is built
+// from. The cached 3'UTR runs to utr3ScanBases, and an insertion past that
+// is left as an insertion rather than guessed at.
+//
+// The second return is how far the 3' shift moved the name, which is what
+// VEP reports as hgvs_offset. TCF7L2 10:114925316_114925317insA is c.*30dup
+// with an offset of 9; this walk found the same name and reported no shift
+// at all.
+func duplicationInUTR3(v *vcf.Variant, t *cache.Transcript, insertedSeq string) (string, int, bool) {
+	if len(insertedSeq) == 0 || len(t.UTR3Sequence) == 0 {
+		return "", 0, false
+	}
+
+	// The base the insertion follows, in transcript order.
+	anchor := v.Pos
+	if t.IsReverseStrand() {
+		anchor = v.Pos + 1
+	}
+	// a is the anchor's position as HGVS names it: "*1" is the first base
+	// after the stop codon, so "*a" is utr[a-1].
+	a, ok := utr3Offset(anchor, t)
+	if !ok {
+		return "", 0, false
+	}
+	anchorOffset := a
+
+	n := len(insertedSeq)
+	utr := t.UTR3Sequence
+	if a > len(utr) {
+		return "", 0, false
+	}
+
+	// 3'-shift first. An insertion can move downstream for as long as the
+	// base after it repeats the first base being inserted, and HGVS names it
+	// at the furthest such position. Without this a run of eight A's gives
+	// *343dup where VEP gives *351dup -- a duplication either way, named in
+	// the wrong place.
+	shifted := []byte(insertedSeq)
+	for a < len(utr) && utr[a] == shifted[0] {
+		shifted = append(shifted[1:], shifted[0])
+		a++
+	}
+	moved := string(shifted)
+
+	shift := a - anchorOffset
+	// Duplicating the bases ending at the anchor: *(a-n+1) through *a.
+	if a-n >= 0 && a <= len(utr) && utr[a-n:a] == moved {
+		return utr3RangeStr(a-n+1, a), shift, true
+	}
+	// Duplicating the bases beginning after it: *(a+1) through *(a+n).
+	if a+n <= len(utr) && utr[a:a+n] == moved {
+		return utr3RangeStr(a+1, a+n), shift, true
+	}
+	// Not a duplication, but the shift still moved it.
+	if moved != insertedSeq || a != anchorOffset {
+		return "*" + strconv.Itoa(a) + "_*" + strconv.Itoa(a+1) + "ins" + moved, shift, true
+	}
+	return "", 0, false
+}
+
+// utr3Offset gives the "*N" a genomic position is named by, reporting false
+// where it is not in the 3'UTR at all.
+func utr3Offset(pos int64, t *cache.Transcript) (int, bool) {
+	name := genomicToHGVScPos(pos, t, true)
+	if !strings.HasPrefix(name, "*") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(name[1:])
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
+// utr3RangeStr names one or two 3'UTR positions.
+func utr3RangeStr(start, end int) string {
+	if start == end {
+		return "*" + strconv.Itoa(start) + "dup"
+	}
+	return "*" + strconv.Itoa(start) + "_*" + strconv.Itoa(end) + "dup"
+}
+
 func checkDuplication(v *vcf.Variant, t *cache.Transcript, insertedSeq string) dupResult {
 	if len(insertedSeq) == 0 || len(t.CDSSequence) == 0 {
 		return dupResult{}

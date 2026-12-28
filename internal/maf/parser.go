@@ -71,6 +71,18 @@ type Parser struct {
 	lineNumber int
 	columns    ColumnIndices
 	headerLine string
+	delimiter  rune
+	// pending holds the first data row where the file had no header and the
+	// columns were read from the row's own shape.
+	pending string
+}
+
+// Delimiter reports the separator the file was found to use.
+func (p *Parser) Delimiter() rune {
+	if p.delimiter == 0 {
+		return '\t'
+	}
+	return p.delimiter
 }
 
 // NewParser creates a new MAF parser for the given file.
@@ -163,7 +175,21 @@ func (p *Parser) parseHeader() error {
 			continue
 		}
 
-		// This should be the header line
+		p.delimiter = sniffDelimiter(line)
+		fields := p.split(line)
+
+		// A file that never named its columns still says where its variants
+		// are, by the shape of its rows. Read the columns off the first row
+		// and keep the row, because it is data and not a header.
+		if !looksLikeHeader(fields) {
+			if c, ok := looksLikePositionalRow(fields); ok {
+				p.setPositionalColumns(c)
+				p.headerLine = p.positionalHeader(len(fields))
+				p.pending = line
+				return nil
+			}
+		}
+
 		p.headerLine = line
 		if err := p.parseColumnIndices(line); err != nil {
 			return err
@@ -172,12 +198,52 @@ func (p *Parser) parseHeader() error {
 	}
 }
 
-// parseColumnIndices parses the header line to find column indices.
-func (p *Parser) parseColumnIndices(headerLine string) error {
-	columns := strings.Split(headerLine, "\t")
+// split cuts a line into cells using the delimiter the file was found to
+// use. A quoted cell is unwrapped, which spreadsheets produce and tabs never
+// need.
+func (p *Parser) split(line string) []string {
+	fields := strings.Split(line, string(p.Delimiter()))
+	if p.Delimiter() == ',' {
+		for i, f := range fields {
+			if len(f) >= 2 && f[0] == '"' && f[len(f)-1] == '"' {
+				fields[i] = strings.ReplaceAll(f[1:len(f)-1], `""`, `"`)
+			}
+		}
+	}
+	return fields
+}
 
-	// Initialize all indices to -1 (not found)
-	p.columns = ColumnIndices{
+// setPositionalColumns records where the five things sit in a file with no
+// header, leaving every other column unfound.
+func (p *Parser) setPositionalColumns(c positionalColumns) {
+	p.columns = emptyColumnIndices()
+	p.columns.Chromosome = c.Chromosome
+	p.columns.StartPosition = c.Start
+	p.columns.EndPosition = c.End
+	p.columns.ReferenceAllele = c.Ref
+	p.columns.TumorSeqAllele2 = c.Alt
+}
+
+// positionalHeader names the columns a headerless file did not, so that the
+// output has a header like any other and the extra columns line up under it.
+func (p *Parser) positionalHeader(n int) string {
+	names := make([]string, n)
+	for i := range names {
+		names[i] = "column_" + strconv.Itoa(i+1)
+	}
+	names[p.columns.Chromosome] = ColChromosome
+	names[p.columns.StartPosition] = ColStartPosition
+	if p.columns.EndPosition >= 0 {
+		names[p.columns.EndPosition] = ColEndPosition
+	}
+	names[p.columns.ReferenceAllele] = ColReferenceAllele
+	names[p.columns.TumorSeqAllele2] = ColTumorSeqAllele2
+	return strings.Join(names, string(p.Delimiter()))
+}
+
+// emptyColumnIndices is every column unfound.
+func emptyColumnIndices() ColumnIndices {
+	return ColumnIndices{
 		Chromosome:            -1,
 		StartPosition:         -1,
 		EndPosition:           -1,
@@ -193,6 +259,13 @@ func (p *Parser) parseColumnIndices(headerLine string) error {
 		VariantClassification: -1,
 		HGVSp:                 -1,
 	}
+}
+
+// parseColumnIndices parses the header line to find column indices.
+func (p *Parser) parseColumnIndices(headerLine string) error {
+	columns := p.split(headerLine)
+
+	p.columns = emptyColumnIndices()
 
 	for i, col := range columns {
 		switch col {
@@ -227,29 +300,48 @@ func (p *Parser) parseColumnIndices(headerLine string) error {
 		}
 	}
 
+	// Whatever the MAF specification did not name, look for under the
+	// spellings other formats use. The canonical names were matched above
+	// and are never displaced.
+	if p.columns.Chromosome == -1 {
+		p.columns.Chromosome = findColumn(columns, chromosomeAliases)
+	}
+	if p.columns.StartPosition == -1 {
+		p.columns.StartPosition = findColumn(columns, startAliases)
+	}
+	if p.columns.EndPosition == -1 {
+		p.columns.EndPosition = findColumn(columns, endAliases)
+	}
+	if p.columns.ReferenceAllele == -1 {
+		p.columns.ReferenceAllele = findColumn(columns, refAliases)
+	}
+	if p.columns.TumorSeqAllele2 == -1 {
+		p.columns.TumorSeqAllele2 = findColumn(columns, altAliases)
+	}
+
 	// Validate required columns
 	if p.columns.Chromosome == -1 {
 		return &ParseError{
 			Line:    p.lineNumber,
-			Message: "required column 'Chromosome' not found in header",
+			Message: "no chromosome column in header (looked for " + strings.Join(chromosomeAliases, ", ") + ")",
 		}
 	}
 	if p.columns.StartPosition == -1 {
 		return &ParseError{
 			Line:    p.lineNumber,
-			Message: "required column 'Start_Position' not found in header",
+			Message: "no start position column in header (looked for " + strings.Join(startAliases, ", ") + ")",
 		}
 	}
 	if p.columns.ReferenceAllele == -1 {
 		return &ParseError{
 			Line:    p.lineNumber,
-			Message: "required column 'Reference_Allele' not found in header",
+			Message: "no reference allele column in header (looked for " + strings.Join(refAliases, ", ") + ")",
 		}
 	}
 	if p.columns.TumorSeqAllele2 == -1 {
 		return &ParseError{
 			Line:    p.lineNumber,
-			Message: "required column 'Tumor_Seq_Allele2' not found in header",
+			Message: "no variant allele column in header (looked for " + strings.Join(altAliases, ", ") + ")",
 		}
 	}
 
@@ -259,6 +351,11 @@ func (p *Parser) parseColumnIndices(headerLine string) error {
 // Next reads the next variant from the MAF file.
 // Returns nil, nil when there are no more variants.
 func (p *Parser) Next() (*vcf.Variant, error) {
+	if p.pending != "" {
+		line := p.pending
+		p.pending = ""
+		return p.parseLine(line)
+	}
 	line, err := p.reader.ReadString('\n')
 	if err != nil {
 		if err == io.EOF {
@@ -284,6 +381,11 @@ func (p *Parser) Next() (*vcf.Variant, error) {
 // NextWithAnnotation reads the next variant along with its MAF annotation data.
 // This is useful for validation against existing annotations.
 func (p *Parser) NextWithAnnotation() (*vcf.Variant, *MAFAnnotation, error) {
+	if p.pending != "" {
+		line := p.pending
+		p.pending = ""
+		return p.parseLineWithAnnotation(line)
+	}
 	line, err := p.reader.ReadString('\n')
 	if err != nil {
 		if err == io.EOF {
@@ -314,7 +416,7 @@ func (p *Parser) parseLine(line string) (*vcf.Variant, error) {
 
 // parseLineWithAnnotation parses a single MAF data line into a Variant and MAFAnnotation.
 func (p *Parser) parseLineWithAnnotation(line string) (*vcf.Variant, *MAFAnnotation, error) {
-	fields := strings.Split(line, "\t")
+	fields := p.split(line)
 
 	// Ensure we have enough columns
 	minCols := max(p.columns.Chromosome, p.columns.StartPosition, p.columns.ReferenceAllele, p.columns.TumorSeqAllele2)

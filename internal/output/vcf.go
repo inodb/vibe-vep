@@ -326,11 +326,7 @@ func buildSourceKeys(sources []annotate.AnnotationSource) []string {
 	for _, src := range sources {
 		name := src.Name()
 		for _, col := range src.Columns() {
-			if name == "" {
-				keys = append(keys, col.Name)
-			} else {
-				keys = append(keys, name+"."+col.Name)
-			}
+			keys = append(keys, col.ExtraKey(name))
 		}
 	}
 	return keys

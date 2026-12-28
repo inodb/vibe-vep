@@ -1,7 +1,7 @@
 ---
 title: Output Formats
 description: VCF and MAF output format details.
-weight: 4
+weight: 5
 aliases:
   - /docs/output-formats/
 ---

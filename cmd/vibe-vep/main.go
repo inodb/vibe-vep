@@ -351,6 +351,27 @@ func loadCache(logger *zap.Logger, assembly string, noCache, clearCache bool) (*
 }
 
 // buildSources creates annotation sources from config.
+// isGRCh37 reports whether an assembly name is GRCh37, whatever case it is
+// written in. normalizeAssembly returns "GRCh37", so comparing against a
+// lowercase literal silently never matches -- which is how SIGNAL, the one
+// GRCh37-only source, came to be skipped on the assembly it exists for.
+// resolveHotspotsPath finds the cancer hotspots table: the configured path if
+// there is one, otherwise the copy sitting with the other downloaded data.
+func resolveHotspotsPath(cacheDir string) string {
+	if p := viper.GetString("annotations.hotspots"); p != "" {
+		return p
+	}
+	p := filepath.Join(rawDirForCache(cacheDir), HotspotsFileName)
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+func isGRCh37(assembly string) bool {
+	return strings.EqualFold(assembly, "GRCh37")
+}
+
 func buildSources(logger *zap.Logger, cacheDir, assembly string) []annotate.AnnotationSource {
 	var sources []annotate.AnnotationSource
 
@@ -367,10 +388,7 @@ func buildSources(logger *zap.Logger, cacheDir, assembly string) []annotate.Anno
 	}
 
 	// Unified genomic index (AlphaMissense + ClinVar + SIGNAL + gnomAD + dbSNP)
-	needGenomic := viper.GetBool("annotations.alphamissense") || viper.GetBool("annotations.clinvar") ||
-		(viper.GetBool("annotations.signal") && assembly == "grch37") || viper.GetBool("annotations.gnomad") ||
-		viper.GetBool("annotations.dbsnp")
-	if needGenomic {
+	if needGenomicIndex(assembly) {
 		gs, err := loadGenomicIndex(logger, cacheDir, assembly)
 		if err != nil {
 			logger.Warn("could not load genomic index (try: vibe-vep prepare --assembly "+assembly+")",
@@ -380,8 +398,9 @@ func buildSources(logger *zap.Logger, cacheDir, assembly string) []annotate.Anno
 		}
 	}
 
-	// Cancer Hotspots
-	if hotspotsPath := viper.GetString("annotations.hotspots"); hotspotsPath != "" {
+	// Cancer Hotspots. The configured path wins; otherwise the downloaded
+	// table is used, so the source needs no configuration to work.
+	if hotspotsPath := resolveHotspotsPath(cacheDir); hotspotsPath != "" {
 		store, err := hotspots.Load(hotspotsPath)
 		if err != nil {
 			logger.Warn("could not load hotspots data (check annotations.hotspots path in config)",
@@ -528,6 +547,18 @@ func gnomadVersionForAssembly(assembly string) string {
 // genomicIndexPath returns the path to the unified SQLite genomic index.
 func genomicIndexPath(cacheDir string) string {
 	return filepath.Join(cacheDir, "genomic_annotations.sqlite")
+}
+
+// needGenomicIndex reports whether any of the sources that live in the
+// genomic index is switched on. All of them are optional and off by default,
+// so an install with none of them wants no index at all -- which is not the
+// same as an index that could not be built, and must not be reported as one.
+func needGenomicIndex(assembly string) bool {
+	return viper.GetBool("annotations.alphamissense") ||
+		viper.GetBool("annotations.clinvar") ||
+		(viper.GetBool("annotations.signal") && isGRCh37(assembly)) ||
+		viper.GetBool("annotations.gnomad") ||
+		viper.GetBool("annotations.dbsnp")
 }
 
 // loadGenomicIndex opens (or builds) the unified genomic annotation index.

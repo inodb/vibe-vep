@@ -64,7 +64,7 @@ func (s *Server) handleEnsemblRegionPost(w http.ResponseWriter, r *http.Request)
 		Variants []string `json:"variants"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		writeDecodeError(w, err)
 		return
 	}
 	if len(body.Variants) == 0 {
@@ -155,7 +155,7 @@ func (s *Server) handleEnsemblHGVSPost(w http.ResponseWriter, r *http.Request) {
 		HGVSNotations []string `json:"hgvs_notations"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		writeDecodeError(w, err)
 		return
 	}
 	if len(body.HGVSNotations) == 0 {

@@ -1,6 +1,8 @@
 package annotate
 
 import (
+	"strings"
+
 	"github.com/inodb/vibe-vep/internal/cache"
 	"github.com/inodb/vibe-vep/internal/vcf"
 )
@@ -62,14 +64,81 @@ func spliceSpanProteinTerms(v *vcf.Variant, t *cache.Transcript) []string {
 	if deleted == 0 {
 		return nil
 	}
+	// Whether the change is in frame is asked of the GENOMIC bases, not the
+	// spliced ones, for the same reason the codons above are: those bases are
+	// what VEP reads the codons off.
+	//
+	// Its inframe_deletion test builds a reference codon string -- what
+	// survives of the first affected codon, the deleted bases, what survives
+	// of the last -- and an alternative of the two survivors alone, and
+	// answers yes outright if one is a prefix or a suffix of the other.
+	// Where the deletion falls on codon boundaries nothing survives, the
+	// alternative is empty, an empty prefix matches, and the answer is yes
+	// however many genomic bases went. Only when something does survive does
+	// VEP trim the two against each other and ask whether the remainder, the
+	// deleted span with its intron, is a multiple of three. It is the
+	// remainder that carries the intron, which is why a deletion of 126
+	// coding bases out of 330 genomic ones is in frame and one of 126 out of
+	// 331 is not -- and VEP calls that protein_altering_variant rather than a
+	// frameshift, because what follows still reads in frame.
 	terms := []string{ConsequenceInframeDeletion}
-	if deleted%3 != 0 {
+	switch {
+	case deleted%3 != 0:
 		terms = []string{ConsequenceFrameshiftVariant}
+	case !genomicSpanIsInFrame(seq, fiveEnd, threeEnd, t):
+		terms = []string{ConsequenceProteinAltering}
 	}
 	if deletedSpanHasStop(seq, start, t) {
 		terms = append(terms, ConsequenceStopLost)
 	}
 	return terms
+}
+
+// genomicSpanIsInFrame runs VEP's own inframe_deletion test over the codon
+// strings it would build.
+//
+// The reference codon is what survives of the first affected codon, then the
+// deleted bases as the genome spells them, then what survives of the last;
+// the alternative is the two survivors alone. VEP answers yes outright if one
+// string is a prefix or a suffix of the other -- which covers every deletion
+// that falls on codon boundaries, since then the alternative is empty and an
+// empty prefix matches anything. Only otherwise does it trim the two against
+// each other and ask whether the remainder, which is the deleted span with
+// its intron still in it, is a multiple of three.
+func genomicSpanIsInFrame(seq string, fiveEnd, threeEnd int64, t *cache.Transcript) bool {
+	first, last := GenomicToCDS(fiveEnd, t), GenomicToCDS(threeEnd, t)
+	if first < 1 || last < first {
+		return true // not describable this way; leave the term alone
+	}
+	firstCodon, lastCodon := (first+2)/3, (last+2)/3
+	if lastCodon*3 > int64(len(t.CDSSequence)) {
+		return true
+	}
+	if !t.IsForwardStrand() {
+		seq = ReverseComplement(seq)
+	}
+	head := t.CDSSequence[(firstCodon-1)*3 : first-1]
+	tail := t.CDSSequence[last : lastCodon*3]
+	ref, alt := head+seq+tail, head+tail
+	if strings.HasPrefix(ref, alt) || strings.HasSuffix(ref, alt) {
+		return true
+	}
+	return len(trimShared(ref, alt))%3 == 0
+}
+
+// trimShared removes the prefix and the suffix two sequences share, and
+// returns what is left of the first.
+func trimShared(ref, alt string) string {
+	i := 0
+	for i < len(ref) && i < len(alt) && ref[i] == alt[i] {
+		i++
+	}
+	r, a := ref[i:], alt[i:]
+	j := 0
+	for j < len(r) && j < len(a) && r[len(r)-1-j] == a[len(a)-1-j] {
+		j++
+	}
+	return r[:len(r)-j]
 }
 
 // deletedCDSBases counts the coding bases a genomic span removes, skipping the

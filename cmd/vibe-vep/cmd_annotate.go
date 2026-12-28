@@ -47,16 +47,30 @@ func newAnnotateMAFCmd(verbose *bool) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "maf <file>",
-		Short: "Annotate variants in a MAF file",
-		Long: `Annotate variants in a MAF file with consequence predictions.
+		Use:     "maf <file>",
+		Aliases: []string{"table", "file", "tsv", "csv"},
+		Short:   "Annotate a MAF, or any table that says where its variants are",
+		Long: `Annotate the variants in a delimited file with consequence predictions.
 
-By default, annotations are appended as vibe.* namespaced columns.
-With --replace, core columns (Hugo_Symbol, Consequence, Variant_Classification,
-Transcript_ID, HGVSc, HGVSp, HGVSp_Short) are overwritten in-place.`,
+A MAF is read as a MAF. Any other table is read by finding the columns that
+say where each variant is -- a chromosome, a start, a reference allele and a
+variant allele, under whichever of the usual names the file happens to use
+(Chromosome/chrom/chr/#CHROM, Start_Position/start/pos, Reference_Allele/ref,
+Tumor_Seq_Allele2/alt/variant_allele, and an end column if there is one).
+Case, spaces, underscores and dots are ignored in those names. Tab and comma
+separated files are both read, and the output keeps whichever was used. A
+file with no header at all is read as chromosome, start, end, reference,
+variant -- or chromosome, position, reference, variant.
+
+Every column of the input is passed through untouched and the annotations are
+appended as vibe.* columns. With --replace, the core MAF columns
+(Hugo_Symbol, Consequence, Variant_Classification, Transcript_ID, HGVSc,
+HGVSp, HGVSp_Short) are overwritten in place instead.`,
 		Example: `  vibe-vep annotate maf input.maf
   vibe-vep annotate maf -o output.maf input.maf
   vibe-vep annotate maf --replace -o annotated.maf input.maf
+  vibe-vep annotate maf --assembly GRCh37 locations.tsv
+  vibe-vep annotate maf --assembly GRCh37 variants.csv
   vibe-vep annotate maf --save-results data_mutations.txt`,
 		Args: cobra.ExactArgs(1),
 		PreRunE: func(cmd *cobra.Command, args []string) error {
@@ -541,6 +555,7 @@ func runAnnotateVariant(logger *zap.Logger, specInput, assembly, specType string
 // runMAFOutput runs MAF annotation mode, preserving all original columns.
 func runMAFOutput(logger *zap.Logger, parser *maf.Parser, ann *annotate.Annotator, out *os.File, sources []annotate.AnnotationSource, newResults *[]duckdb.VariantResult, mostSevere, replace bool, excludeCols []string) error {
 	mafWriter := output.NewMAFWriter(out, parser.Header(), parser.Columns())
+	mafWriter.SetDelimiter(parser.Delimiter())
 	mafWriter.SetSources(sources)
 	mafWriter.SetReplace(replace)
 	if len(excludeCols) > 0 {

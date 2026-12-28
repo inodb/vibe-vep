@@ -3,6 +3,11 @@
 // built into a local SQLite database keyed by (peptide_md5, analysis).
 //
 // Source: https://ftp.ensembl.org/pub/release-115/mysql/homo_sapiens_variation_115_38/
+// and, for GRCh37, the frozen tree: pub/grch37/release-115/.../_115_37/
+//
+// The dump escapes a byte it cannot write literally by putting a backslash in
+// front of that same byte, so a matrix carrying a 0x0A reads as two lines
+// unless records are split on an unescaped newline. See splitEscapedLines.
 // Binary: gzip-compressed, 3-byte header, then (position * 20 + aa_index) * 2 bytes
 // Each prediction is 16-bit LE: top 2 bits = qualitative, bottom 10 bits = score/1000
 package ensemblpred
@@ -48,7 +53,7 @@ type Prediction struct {
 // SIFT qualitative predictions (top 2 bits of the 16-bit value).
 var siftPreds = [4]string{"tolerated", "deleterious", "tolerated_low_confidence", "deleterious_low_confidence"}
 
-// PolyPhen HDIV qualitative predictions.
+// PolyPhen qualitative predictions.
 var pp2Preds = [4]string{"probably_damaging", "possibly_damaging", "benign", "unknown"}
 
 // headerSize is the number of bytes at the start of the decompressed matrix to skip.
@@ -322,6 +327,7 @@ func loadPredictions(db *sql.DB, path string, md5Map map[int]string) (int64, err
 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 16*1024*1024), 16*1024*1024) // large buffer for binary blobs
+	scanner.Split(splitEscapedLines)
 
 	var count int64
 	for scanner.Scan() {
@@ -353,14 +359,27 @@ func loadPredictions(db *sql.DB, path string, md5Map map[int]string) (int64, err
 		}
 		analysis, ok := analysisName[attribID]
 		if !ok {
-			continue // skip polyphen_humvar and unknown analyses
+			continue // skip polyphen_humdiv and unknown analyses
 		}
-		// Only keep sift and polyphen_humdiv.
-		if analysis != "sift" && analysis != "polyphen_humdiv" {
+		// Only keep sift and polyphen_humvar. VEP reports humVar unless it is
+		// asked for humDiv -- its --humdiv flag reads "instead of the default
+		// humVar" -- so humVar is what genome-nexus serves and what we have to
+		// store to agree with it. humDiv scores the same substitution higher,
+		// which is how reading the wrong one showed up: every disagreement ran
+		// one way.
+		if analysis != "sift" && analysis != "polyphen_humvar" {
 			continue
 		}
 
-		blob := unescapeMySQL(line[tab2+1:])
+		// \N is how the dump spells a NULL column: three proteins carry no
+		// PolyPhen matrix at all. Storing the unescaped form would leave a
+		// one-byte row that every lookup has to decompress and reject.
+		raw := line[tab2+1:]
+		if bytes.Equal(raw, []byte(`\N`)) {
+			continue
+		}
+
+		blob := unescapeMySQL(raw)
 
 		if _, err := stmt.Exec(md5hex, analysis, blob); err != nil {
 			return 0, fmt.Errorf("insert prediction: %w", err)
@@ -375,6 +394,44 @@ func loadPredictions(db *sql.DB, path string, md5Map map[int]string) (int64, err
 		return 0, err
 	}
 	return count, nil
+}
+
+// splitEscapedLines is a bufio.SplitFunc that ends a record only at a newline
+// the dump did not escape.
+//
+// Ensembl writes a literal 0x0A inside a prediction matrix as a backslash
+// followed by that same byte, not as the two characters \ and n. Splitting on
+// every 0x0A therefore cuts the record at the first such byte and stores the
+// fragment before it, which is a gzip stream missing its tail: 97% of the
+// matrices in release 115 carry at least one, and that is how SIFT and
+// PolyPhen came to be silently absent from almost every protein.
+//
+// A newline is a real record boundary when an even number of backslashes
+// precedes it -- none at all, or a backslash that was itself escaped.
+func splitEscapedLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\n' && !isEscaped(data, i) {
+			return i + 1, data[:i], nil
+		}
+	}
+	if atEOF {
+		if len(data) == 0 {
+			return 0, nil, nil
+		}
+		return len(data), data, nil
+	}
+	return 0, nil, nil // need more data to find the end of this record
+}
+
+// isEscaped reports whether the byte at i is preceded by an odd number of
+// backslashes, which is what makes it part of the blob rather than a
+// delimiter.
+func isEscaped(data []byte, i int) bool {
+	n := 0
+	for j := i - 1; j >= 0 && data[j] == '\\'; j-- {
+		n++
+	}
+	return n%2 == 1
 }
 
 // unescapeMySQL decodes MySQL's backslash-escaped binary format in TSV dumps.
@@ -411,7 +468,7 @@ func unescapeMySQL(data []byte) []byte {
 
 // Lookup retrieves a prediction for a specific amino acid change.
 // position is 1-based. altAA is the single-letter alternate amino acid.
-// analysis is "sift" or "polyphen_humdiv".
+// analysis is "sift" or "polyphen_humvar".
 func (s *Store) Lookup(md5, analysis string, position int, altAA byte) (Prediction, bool) {
 	idx := aaIndex(altAA)
 	if idx < 0 || position < 1 {
@@ -444,7 +501,7 @@ func (s *Store) Lookup(md5, analysis string, position int, altAA byte) (Predicti
 	switch analysis {
 	case "sift":
 		predStr = siftPreds[pred]
-	case "polyphen_humdiv":
+	case "polyphen_humvar":
 		predStr = pp2Preds[pred]
 	default:
 		predStr = ""
@@ -545,11 +602,15 @@ func (s *Source) MatchLevel() annotate.MatchLevel { return annotate.MatchProtein
 func (s *Source) Store() *Store                   { return s.store }
 
 func (s *Source) Columns() []annotate.ColumnDef {
+	// Key repeats Name because these four already carry their own prefix and
+	// are stored under it: the GN, VEP and JSONL responses all read
+	// sift.score, so the table writers have to look there too rather than
+	// under ensembl_predictions.sift.score.
 	return []annotate.ColumnDef{
-		{Name: "sift.score", Description: "SIFT score (0-1, lower = more damaging)"},
-		{Name: "sift.prediction", Description: "SIFT prediction (deleterious/tolerated)"},
-		{Name: "polyphen.score", Description: "PolyPhen-2 HDIV score (0-1, higher = more damaging)"},
-		{Name: "polyphen.prediction", Description: "PolyPhen-2 HDIV prediction (probably_damaging/possibly_damaging/benign)"},
+		{Name: "sift.score", Key: extraKeySiftScore, Description: "SIFT score (0-1, lower = more damaging)"},
+		{Name: "sift.prediction", Key: extraKeySiftPred, Description: "SIFT prediction (deleterious/tolerated)"},
+		{Name: "polyphen.score", Key: extraKeyPP2Score, Description: "PolyPhen-2 HumVar score (0-1, higher = more damaging)"},
+		{Name: "polyphen.prediction", Key: extraKeyPP2Pred, Description: "PolyPhen-2 HumVar prediction (probably_damaging/possibly_damaging/benign)"},
 	}
 }
 
@@ -575,7 +636,7 @@ func (s *Source) Annotate(_ *vcf.Variant, anns []*annotate.Annotation) {
 			ann.SetExtraKey(extraKeySiftPred, p.Pred)
 		}
 
-		if p, ok := s.store.Lookup(ann.PeptideMD5, "polyphen_humdiv", pos, altAA); ok {
+		if p, ok := s.store.Lookup(ann.PeptideMD5, "polyphen_humvar", pos, altAA); ok {
 			ann.SetExtraKey(extraKeyPP2Score, formatScore(p.Score))
 			ann.SetExtraKey(extraKeyPP2Pred, p.Pred)
 		}

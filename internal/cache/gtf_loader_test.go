@@ -173,3 +173,20 @@ func TestGENCODELoader_RefSeqIDsNilWhenUnmapped(t *testing.T) {
 	require.NotNil(t, tr)
 	assert.Nil(t, tr.RefSeqIDs, "unmapped transcript must stay nil so the JSON field is omitted")
 }
+
+// GENCODE v19 spells one biotype differently from every Ensembl release the
+// annotation is compared against. Of the 37 transcript_type values in the v19
+// GTF it is the only one that was later respelled, and 100 transcripts carry
+// it.
+func TestBiotypeIsSpelledTheWayEnsemblSpellsIt(t *testing.T) {
+	assert.Equal(t, "3prime_overlapping_ncRNA", ensemblBiotype("3prime_overlapping_ncrna"))
+
+	// Every other v19 biotype is passed through untouched, including the
+	// ones that merely look like they might have been renamed.
+	for _, b := range []string{
+		"protein_coding", "lincRNA", "misc_RNA", "Mt_tRNA", "Mt_rRNA",
+		"nonsense_mediated_decay", "sense_overlapping", "IG_V_pseudogene",
+	} {
+		assert.Equal(t, b, ensemblBiotype(b))
+	}
+}
